@@ -97,7 +97,7 @@ jobs:
                 defaultBranchRef { name target { oid } }
                 pullRequest(number: $number) {
                   state isDraft mergeStateStatus headRefName headRefOid baseRefName
-                  author { login }
+                  author { __typename ... on Bot { databaseId } }
                   headRepository { nameWithOwner }
                   headRef { target { oid } }
                   baseRef { target { oid } }
@@ -109,7 +109,8 @@ jobs:
             --arg base "$base" --arg base_sha "$base_sha" --argjson count "$commit_count" '
               .defaultBranchRef.name == $base and .defaultBranchRef.target.oid == $base_sha
               and (.pullRequest | .state == "OPEN" and .isDraft == false and .mergeStateStatus == "CLEAN"
-                and .author.login == "dependabot[bot]" and .headRepository.nameWithOwner == $repo
+                and .author.__typename == "Bot" and .author.databaseId == 49699333
+                and .headRepository.nameWithOwner == $repo
                 and .headRefName == $branch and .headRefOid == $head and .headRef.target.oid == $head
                 and .baseRefName == $base and .baseRef.target.oid == $base_sha
                 and .commits.totalCount == $count)
