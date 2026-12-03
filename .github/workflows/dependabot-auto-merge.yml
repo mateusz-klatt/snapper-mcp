@@ -128,10 +128,21 @@ jobs:
             exit 0
           fi
 
-          if ! gh api --paginate --method GET "repos/$GH_REPO/pulls" \
-            -f state=open -f "base=$HEAD_BRANCH" -F per_page=100 |
-            jq -se 'length > 0 and all(.[]; type == "array" and length == 0)' >/dev/null; then
-            printf '%s\n' 'Could not confirm there are no open pull requests based on the source branch.'
+          if ! references=$(gh api --paginate --method GET "repos/$GH_REPO/pulls" \
+            -f state=open -F per_page=100 |
+            jq -se --arg repo "$GH_REPO" --arg branch "$HEAD_BRANCH" '
+              if length == 0 or any(.[]; type != "array") then error("Expected paginated pull requests")
+              else
+                [.[][] | select(
+                  (.base.repo.full_name == $repo and .base.ref == $branch)
+                  or (.head.repo.full_name == $repo and .head.ref == $branch)
+                )] | length
+              end'); then
+            printf '%s\n' 'Could not verify open pull request references to the source branch.'
+            exit 0
+          fi
+          if [[ "$references" != 0 ]]; then
+            printf '%s\n' 'An open pull request still uses the source branch.'
             exit 0
           fi
 
