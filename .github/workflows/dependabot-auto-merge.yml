@@ -1,23 +1,113 @@
 name: dependabot-auto-merge
 
-on: pull_request
+on:
+  workflow_run:
+    workflows: ["CI", "gitleaks", "sonarcloud"]
+    types: [completed]
 
 jobs:
   auto-merge:
     runs-on: ubuntu-latest
-    if: ${{ github.event.pull_request.user.login == 'dependabot[bot]' }}
+    if: >-
+      ${{ github.event.workflow_run.conclusion == 'success' &&
+          github.event.workflow_run.event == 'pull_request' &&
+          contains(fromJSON('[".github/workflows/ci.yml", ".github/workflows/gitleaks.yml", ".github/workflows/sonarcloud.yml"]'), github.event.workflow_run.path) &&
+          github.event.workflow_run.repository.full_name == github.repository &&
+          github.event.workflow_run.head_repository.full_name == github.repository &&
+          github.event.workflow_run.actor.login == 'dependabot[bot]' }}
     permissions:
       contents: write
-      pull-requests: write
+      pull-requests: read
     steps:
-      - name: Fetch Dependabot metadata
-        id: meta
-        uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3
-        with:
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-      - name: Enable auto-merge (patch/minor any ecosystem, or any github-actions update)
-        if: ${{ steps.meta.outputs.update-type == 'version-update:semver-patch' || steps.meta.outputs.update-type == 'version-update:semver-minor' || steps.meta.outputs.package-ecosystem == 'github_actions' || steps.meta.outputs.package-ecosystem == 'github-actions' }}
-        run: gh pr merge --auto --squash "$PR_URL"
+      - name: Verify the tested Dependabot head and merge
+        shell: bash
         env:
-          PR_URL: ${{ github.event.pull_request.html_url }}
+          GH_REPO: ${{ github.repository }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          REQUIRED_CHECKS: '["lint + typecheck + stdout-gate + build + test (26, macos-latest)", "lint + typecheck + stdout-gate + build + test (26, ubuntu-latest)", "lint + typecheck + stdout-gate + build + test (26, windows-latest)", "gitleaks secret scan", "SonarCloud scan"]'
+        run: |
+          set -euo pipefail
+          [[ -n "$HEAD_BRANCH" && "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]
+          owner=${GH_REPO%%/*}
+          repo=${GH_REPO#*/}
+          base=$(gh api "repos/$GH_REPO" --jq .default_branch)
+
+          pr=$(gh api --paginate --method GET "repos/$GH_REPO/pulls" \
+            -f state=open -f "head=$owner:$HEAD_BRANCH" -f "base=$base" -F per_page=100 |
+            jq -sr --arg repo "$GH_REPO" --arg branch "$HEAD_BRANCH" --arg sha "$HEAD_SHA" --arg base "$base" '
+              (add // []) | map(select(
+                .state == "open" and .draft == false and .user.login == "dependabot[bot]"
+                and .head.repo.full_name == $repo and .head.ref == $branch and .head.sha == $sha
+                and .base.repo.full_name == $repo and .base.ref == $base
+              )) | if length == 1 then .[0].number
+              elif length == 0 then empty
+              else error("Multiple pull requests match the tested head")
+              end')
+          if [[ -z "$pr" ]]; then
+            printf '%s\n' 'No open Dependabot pull request matches this CI run.'
+            exit 0
+          fi
+
+          branch=$(jq -rn --arg name "$base" '$name | @uri')
+          base_sha=$(gh api "repos/$GH_REPO/branches/$branch" --jq .commit.sha)
+          commit_count=$(gh api "repos/$GH_REPO/pulls/$pr" --jq .commits)
+          [[ "$base_sha" =~ ^[0-9a-f]{40}$ && "$commit_count" =~ ^[1-9][0-9]*$ ]]
+
+          if ! gh api "repos/$GH_REPO/rules/branches/$branch" |
+            jq -e --argjson expected "$REQUIRED_CHECKS" '
+              (any(.[]; .type == "merge_queue") | not)
+              and (
+                [.[] | select(.type == "required_status_checks"
+                  and .parameters.strict_required_status_checks_policy == true)
+                  | .parameters.required_status_checks[]?
+                  | select(.integration_id == 15368) | .context] as $available
+                | all($expected[]; . as $context | $available | index($context) != null)
+              )' >/dev/null; then
+            printf '%s\n' 'The target branch must require up-to-date native CI and permit direct merges.' >&2
+            exit 1
+          fi
+
+          # Compare immutable SHAs so a branch change cannot mix pages of commit evidence.
+          if ! gh api --paginate "repos/$GH_REPO/compare/$base_sha...$HEAD_SHA?per_page=100" |
+            jq -es --arg base "$base_sha" --arg head "$HEAD_SHA" --argjson count "$commit_count" '
+              length > 0
+              and all(.[]; .base_commit.sha == $base and .merge_base_commit.sha == $base
+                and .total_commits == $count)
+              and ([.[].commits[]] | length == $count and .[-1].sha == $head
+                and (unique_by(.sha) | length == $count)
+                and all(.[]; .author.login == "dependabot[bot]" and .commit.verification.verified == true
+                  and (.committer.login == "web-flow" or .committer.login == "dependabot[bot]")))
+            ' >/dev/null; then
+            printf '%s\n' 'The tested head must contain only verified Dependabot commits on the current base.' >&2
+            exit 1
+          fi
+
+          live=$(gh api graphql -F owner="$owner" -F name="$repo" -F number="$pr" -f query='
+            query($owner: String!, $name: String!, $number: Int!) {
+              repository(owner: $owner, name: $name) {
+                defaultBranchRef { name target { oid } }
+                pullRequest(number: $number) {
+                  state isDraft mergeStateStatus headRefName headRefOid baseRefName
+                  author { login }
+                  headRepository { nameWithOwner }
+                  headRef { target { oid } }
+                  baseRef { target { oid } }
+                  commits(first: 1) { totalCount }
+                }
+              }
+            }' --jq '.data.repository')
+          if ! jq -e --arg repo "$GH_REPO" --arg branch "$HEAD_BRANCH" --arg head "$HEAD_SHA" \
+            --arg base "$base" --arg base_sha "$base_sha" --argjson count "$commit_count" '
+              .defaultBranchRef.name == $base and .defaultBranchRef.target.oid == $base_sha
+              and (.pullRequest | .state == "OPEN" and .isDraft == false and .mergeStateStatus == "CLEAN"
+                and .author.login == "dependabot[bot]" and .headRepository.nameWithOwner == $repo
+                and .headRefName == $branch and .headRefOid == $head and .headRef.target.oid == $head
+                and .baseRefName == $base and .baseRef.target.oid == $base_sha
+                and .commits.totalCount == $count)
+            ' <<< "$live" >/dev/null; then
+            printf '%s\n' 'The pull request is not clean at the verified head and base.'
+            exit 0
+          fi
+          gh pr merge "$pr" --squash --match-head-commit "$HEAD_SHA"
