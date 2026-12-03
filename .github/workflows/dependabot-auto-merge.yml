@@ -8,14 +8,8 @@ on:
 jobs:
   auto-merge:
     runs-on: ubuntu-latest
-    if: >-
-      ${{ github.event.workflow_run.conclusion == 'success' &&
-          github.event.workflow_run.event == 'pull_request' &&
-          contains(fromJSON('[".github/workflows/ci.yml", ".github/workflows/gitleaks.yml", ".github/workflows/sonarcloud.yml"]'), github.event.workflow_run.path) &&
-          github.event.workflow_run.repository.full_name == github.repository &&
-          github.event.workflow_run.head_repository.full_name == github.repository &&
-          github.event.workflow_run.actor.login == 'dependabot[bot]' }}
     permissions:
+      actions: read
       contents: write
       pull-requests: read
     steps:
@@ -24,11 +18,24 @@ jobs:
         env:
           GH_REPO: ${{ github.repository }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
-          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          WORKFLOW_PATHS: '[".github/workflows/ci.yml", ".github/workflows/gitleaks.yml", ".github/workflows/sonarcloud.yml"]'
           REQUIRED_CHECKS: '["lint + typecheck + stdout-gate + build + test (26, macos-latest)", "lint + typecheck + stdout-gate + build + test (26, ubuntu-latest)", "lint + typecheck + stdout-gate + build + test (26, windows-latest)", "gitleaks secret scan", "SonarCloud scan"]'
         run: |
           set -euo pipefail
+          [[ "$RUN_ID" =~ ^[0-9]+$ ]]
+          run=$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID")
+          if ! jq -e --arg repo "$GH_REPO" --argjson paths "$WORKFLOW_PATHS" '
+            .status == "completed" and .conclusion == "success" and .event == "pull_request"
+            and .repository.full_name == $repo and .head_repository.full_name == $repo
+            and .actor.login == "dependabot[bot]"
+            and (.path as $path | $paths | index($path) != null)
+          ' <<< "$run" >/dev/null; then
+            printf '%s\n' 'No successful native Dependabot run to merge.'
+            exit 0
+          fi
+          HEAD_BRANCH=$(jq -er .head_branch <<< "$run")
+          HEAD_SHA=$(jq -er .head_sha <<< "$run")
           [[ -n "$HEAD_BRANCH" && "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]
           owner=${GH_REPO%%/*}
           repo=${GH_REPO#*/}
