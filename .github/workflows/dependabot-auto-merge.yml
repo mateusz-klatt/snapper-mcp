@@ -119,3 +119,31 @@ jobs:
             exit 0
           fi
           gh pr merge "$pr" --squash --match-head-commit "$HEAD_SHA"
+
+          merged=$(gh api "repos/$GH_REPO/pulls/$pr")
+          if ! jq -e --arg repo "$GH_REPO" --arg branch "$HEAD_BRANCH" --arg head "$HEAD_SHA" '
+            .merged == true and .head.repo.full_name == $repo and .head.ref == $branch and .head.sha == $head
+          ' <<< "$merged" >/dev/null; then
+            printf '%s\n' 'The pull request was not merged with the verified source branch and head.'
+            exit 0
+          fi
+
+          if ! gh api --paginate --method GET "repos/$GH_REPO/pulls" \
+            -f state=open -f "base=$HEAD_BRANCH" -F per_page=100 |
+            jq -se 'length > 0 and all(.[]; type == "array" and length == 0)' >/dev/null; then
+            printf '%s\n' 'Could not confirm there are no open pull requests based on the source branch.'
+            exit 0
+          fi
+
+          source_ref="refs/heads/$HEAD_BRANCH"
+          git check-ref-format "$source_ref"
+          remote="https://github.com/$GH_REPO.git"
+          git_auth=(git -c credential.helper= -c 'credential.helper=!gh auth git-credential')
+          source=$("${git_auth[@]}" ls-remote --refs "$remote" "$source_ref")
+          if [[ -z "$source" ]]; then
+            exit 0
+          fi
+
+          scratch=$(mktemp -d "$RUNNER_TEMP/dependabot-refs.XXXXXXXX")
+          git init --quiet "$scratch"
+          "${git_auth[@]}" -C "$scratch" push --force-with-lease="$source_ref:$HEAD_SHA" "$remote" ":$source_ref"
