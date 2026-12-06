@@ -3,6 +3,8 @@
  *
  * Sequence
  *   1. parseEnv()  — fail-fast with stderr + exit 1 on missing/invalid.
+ *      Then warn (without failing) when the access token is expired or
+ *      expires within 7 days, naming the rotate path.
  *   2. TokenStore({access}).
  *   3. bridgeFetch = createBridgeFetch(store, logger).
  *   4. StreamableHTTPClientTransport(baseUrl, {fetch: bridgeFetch}) —
@@ -34,6 +36,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 
 import { createBridgeFetch } from "./bridge_fetch.js";
+import { tokenExpiryWarning } from "./check.js";
 import { ClientArgError, parseClientName, type ClientName } from "./clients.js";
 import { BridgeStartupError, EnvValidationError } from "./errors.js";
 import { parseCliFlags, parseEnv, redactCliArg, type BridgeEnv } from "./env.js";
@@ -79,6 +82,7 @@ export interface MainOptions {
   readonly stdioTransport?: StdioServerTransport;
   readonly install?: boolean;
   readonly wakeWsClientFactory?: (opts: WsClientOptions) => WsClient;
+  readonly now?: () => Date;
 }
 
 export interface ProxyWakeFlags {
@@ -159,6 +163,11 @@ export async function main(options: MainOptions = {}): Promise<void> {
     logger.error(err.message);
     process.exit(1);
     return;
+  }
+
+  const expiryWarning = tokenExpiryWarning(env.accessToken, options.now?.() ?? new Date());
+  if (expiryWarning !== null) {
+    logger.warn(expiryWarning);
   }
 
   await seedConfigFileIfPluginContext(env, source, logger);
