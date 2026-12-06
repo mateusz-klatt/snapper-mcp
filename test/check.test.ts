@@ -79,7 +79,7 @@ describe("checkMain", () => {
       env: { SNAPPER_BASE_URL: VALID_BASE_URL, SNAPPER_ACCESS_TOKEN: token },
     });
     expect(code).toBe(2);
-    expect(stdout.text()).toContain("status: EXPIRED");
+    expect(stdout.text()).toContain(`status: EXPIRED — ${ROTATE_HINT}`);
     expect(stderr.text()).toBe("");
   });
 
@@ -314,6 +314,17 @@ describe("tokenExpiryWarning", () => {
       `access token expired 2026-12-05T12:00:00.000Z (1.0d ago): ${ROTATE_HINT}`,
     );
     expect(tokenExpiryWarning(makeJwt({ exp: nowSeconds }), now)).toMatch(/^access token expired /);
+  });
+
+  it("pins the window at exactly 604800 seconds, inclusive", () => {
+    expect(EXPIRY_WARNING_SECONDS).toBe(604800);
+    expect(tokenExpiryWarning(makeJwt({ exp: nowSeconds + 604800 }), now)).toMatch(/^access token expires /);
+    expect(tokenExpiryWarning(makeJwt({ exp: nowSeconds + 604801 }), now)).toBeNull();
+  });
+
+  it("stays silent for an exp outside the Date range instead of throwing", () => {
+    expect(tokenExpiryWarning(makeJwt({ exp: 1e13 }), now)).toBeNull();
+    expect(tokenExpiryWarning(makeJwt({ exp: -1e13 }), now)).toBeNull();
   });
 
   it("stays silent outside the window, without exp, or for a non-JWT token", () => {

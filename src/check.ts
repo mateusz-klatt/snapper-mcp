@@ -147,8 +147,9 @@ function reportToken(
  * result only drives a warning, and the backend still authenticates every
  * request. The message names the expiry time and the rotate path, never
  * the token itself. Returns null when the token is not a decodable JWT,
- * has no numeric `exp`, or is not close to expiry; `check` reports those
- * cases in detail.
+ * has no numeric `exp`, has an `exp` outside the Date range, or is not
+ * close to expiry; `check` reports those cases in detail. A startup
+ * warning must never stop the proxy.
  */
 export function tokenExpiryWarning(token: string, now: Date): string | null {
   let exp: number | null;
@@ -161,7 +162,13 @@ export function tokenExpiryWarning(token: string, now: Date): string | null {
   const remaining = exp - Math.floor(now.getTime() / 1000);
   if (remaining > EXPIRY_WARNING_SECONDS) return null;
   const verb = remaining <= 0 ? "expired" : "expires";
-  return `access token ${verb} ${formatEpoch(exp, now)}: ${ROTATE_HINT}`;
+  let when: string;
+  try {
+    when = formatEpoch(exp, now);
+  } catch {
+    return null;
+  }
+  return `access token ${verb} ${when}: ${ROTATE_HINT}`;
 }
 
 export interface CheckMainArgs {
