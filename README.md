@@ -345,9 +345,21 @@ snapper-mcp check
 
 Exit codes:
 
-- `0` — token decoded, base URL parsed, expiry OK.
+- `0` — token decoded, base URL parsed, not expired.
 - `1` — env validation failed (missing or malformed inputs).
 - `2` — token decoded but is already expired or has no `exp` claim.
+
+Delegate tokens expire after 90 days, and an expired token silently
+disconnects the client. When `exp` is within 7 days, `check` still exits
+`0` but prints `status: EXPIRES SOON` with the rotate path, and an
+expired token prints `status: EXPIRED` with the same path. `doctor`
+shows the same status line. The proxy also logs a warning to stderr at
+startup when the token is expired or expires within 7 days. It never
+logs the token itself.
+
+To rotate: create a new AI delegate on the Snapper AI Integration page,
+set its token as `SNAPPER_ACCESS_TOKEN`, then deactivate the old
+delegate.
 
 The same `--config=PATH`, `--access-token`, and `--base-url` flags
 the proxy + watch subcommands accept also work for `check`.

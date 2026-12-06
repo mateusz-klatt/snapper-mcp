@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Warn before the access token expires. `check` and `doctor` report `status: EXPIRES SOON` with the rotate path when `exp` is within 7 days (exit code unchanged), and the proxy logs a startup warning on stderr when the token is expired or expires within 7 days. The token is decoded locally, without a signature check, and is never logged.
+
 ### Fixed
 
 - Prevent concurrent lock ownership during payload publication, live-holder aging, stale-lock cleanup, and repeated owner release. Locks now use complete-payload exclusive hard-link publication, online third-party reclaim is disabled, and owner release is single-flight.

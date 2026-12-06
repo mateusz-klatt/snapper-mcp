@@ -4,7 +4,7 @@ import { join } from "node:path";
 
 import { describe, expect, it } from "vitest";
 
-import { checkMain } from "../src/check.js";
+import { EXPIRY_WARNING_SECONDS, ROTATE_HINT, checkMain, tokenExpiryWarning } from "../src/check.js";
 
 const VALID_BASE_URL = "https://snapper.example.com/api/mcp";
 
@@ -41,7 +41,7 @@ function fakeStreams(): { stdout: WriteSink; stderr: WriteSink } {
 
 describe("checkMain", () => {
   it("decodes a valid token and returns 0 with operator-relevant claims", async () => {
-    const future = Math.floor(Date.now() / 1000) + 3600;
+    const future = Math.floor(Date.now() / 1000) + 30 * 86400;
     const past = Math.floor(Date.now() / 1000) - 60;
     const token = makeJwt({
       sub: "user-pid-123",
@@ -79,8 +79,43 @@ describe("checkMain", () => {
       env: { SNAPPER_BASE_URL: VALID_BASE_URL, SNAPPER_ACCESS_TOKEN: token },
     });
     expect(code).toBe(2);
-    expect(stdout.text()).toContain("status: EXPIRED");
+    expect(stdout.text()).toContain(`status: EXPIRED — ${ROTATE_HINT}`);
     expect(stderr.text()).toBe("");
+  });
+
+  it("reports EXPIRES SOON with the rotate path but still returns 0 inside the 7-day window", async () => {
+    const now = new Date("2026-12-06T12:00:00Z");
+    const nowSeconds = Math.floor(now.getTime() / 1000);
+    const token = makeJwt({ sub: "user-pid", exp: nowSeconds + EXPIRY_WARNING_SECONDS });
+    const { stdout, stderr } = fakeStreams();
+    const code = await checkMain({
+      argv: [],
+      stdout,
+      stderr,
+      now,
+      env: { SNAPPER_BASE_URL: VALID_BASE_URL, SNAPPER_ACCESS_TOKEN: token },
+    });
+    expect(code).toBe(0);
+    expect(stdout.text()).toContain(`status: EXPIRES SOON — ${ROTATE_HINT}`);
+    expect(stdout.text()).not.toContain(token);
+    expect(stderr.text()).toBe("");
+  });
+
+  it("reports valid one second past the 7-day window", async () => {
+    const now = new Date("2026-12-06T12:00:00Z");
+    const nowSeconds = Math.floor(now.getTime() / 1000);
+    const token = makeJwt({ sub: "user-pid", exp: nowSeconds + EXPIRY_WARNING_SECONDS + 1 });
+    const { stdout, stderr } = fakeStreams();
+    const code = await checkMain({
+      argv: [],
+      stdout,
+      stderr,
+      now,
+      env: { SNAPPER_BASE_URL: VALID_BASE_URL, SNAPPER_ACCESS_TOKEN: token },
+    });
+    expect(code).toBe(0);
+    expect(stdout.text()).toContain("status: valid");
+    expect(stdout.text()).not.toContain("EXPIRES SOON");
   });
 
   it("returns 2 when the token has no exp claim", async () => {
@@ -109,7 +144,7 @@ describe("checkMain", () => {
   });
 
   it("returns 1 when SNAPPER_BASE_URL is missing", async () => {
-    const token = makeJwt({ sub: "user-pid", exp: Math.floor(Date.now() / 1000) + 3600 });
+    const token = makeJwt({ sub: "user-pid", exp: Math.floor(Date.now() / 1000) + 30 * 86400 });
     const { stdout, stderr } = fakeStreams();
     const code = await checkMain({
       argv: [],
@@ -179,7 +214,7 @@ describe("checkMain", () => {
   });
 
   it("accepts the token via --access-token CLI flag", async () => {
-    const token = makeJwt({ sub: "user-pid", exp: Math.floor(Date.now() / 1000) + 3600 });
+    const token = makeJwt({ sub: "user-pid", exp: Math.floor(Date.now() / 1000) + 30 * 86400 });
     const { stdout } = fakeStreams();
     const code = await checkMain({
       argv: ["--access-token", token, "--base-url", VALID_BASE_URL],
@@ -210,7 +245,7 @@ describe("checkMain", () => {
   it("loads credentials from a --config JSON file", async () => {
     const dir = mkdtempSync(join(tmpdir(), "snapper-mcp-check-"));
     const configPath = join(dir, "env.json");
-    const token = makeJwt({ sub: "u", exp: Math.floor(Date.now() / 1000) + 3600 });
+    const token = makeJwt({ sub: "u", exp: Math.floor(Date.now() / 1000) + 30 * 86400 });
     writeFileSync(
       configPath,
       JSON.stringify({ SNAPPER_BASE_URL: VALID_BASE_URL, SNAPPER_ACCESS_TOKEN: token }),
@@ -233,7 +268,7 @@ describe("checkMain", () => {
   });
 
   it("threads --profile through to profile-specific env vars", async () => {
-    const token = makeJwt({ sub: "prod-user", exp: Math.floor(Date.now() / 1000) + 3600 });
+    const token = makeJwt({ sub: "prod-user", exp: Math.floor(Date.now() / 1000) + 30 * 86400 });
     const { stdout } = fakeStreams();
     const code = await checkMain({
       argv: ["--profile=prod"],
@@ -260,5 +295,43 @@ describe("checkMain", () => {
     expect(code).toBe(1);
     expect(stderr.text()).toContain("profile=prod");
     expect(stderr.text()).toContain("SNAPPER_PROFILE_PROD_BASE_URL");
+  });
+});
+
+describe("tokenExpiryWarning", () => {
+  const now = new Date("2026-12-06T12:00:00Z");
+  const nowSeconds = Math.floor(now.getTime() / 1000);
+
+  it("warns with the expiry time and rotate path inside the window, never the token", () => {
+    const token = makeJwt({ exp: nowSeconds + 3 * 86400 });
+    const warning = tokenExpiryWarning(token, now);
+    expect(warning).toBe(`access token expires 2026-12-09T12:00:00.000Z (in 3.0d): ${ROTATE_HINT}`);
+    expect(warning).not.toContain(token);
+  });
+
+  it("says expired for a past or exactly-now exp", () => {
+    expect(tokenExpiryWarning(makeJwt({ exp: nowSeconds - 86400 }), now)).toBe(
+      `access token expired 2026-12-05T12:00:00.000Z (1.0d ago): ${ROTATE_HINT}`,
+    );
+    expect(tokenExpiryWarning(makeJwt({ exp: nowSeconds }), now)).toMatch(/^access token expired /);
+  });
+
+  it("pins the window at exactly 604800 seconds, inclusive", () => {
+    expect(EXPIRY_WARNING_SECONDS).toBe(604800);
+    expect(tokenExpiryWarning(makeJwt({ exp: nowSeconds + 604800 }), now)).toMatch(/^access token expires /);
+    expect(tokenExpiryWarning(makeJwt({ exp: nowSeconds + 604801 }), now)).toBeNull();
+  });
+
+  it("stays silent for an exp outside the Date range instead of throwing", () => {
+    expect(tokenExpiryWarning(makeJwt({ exp: 1e13 }), now)).toBeNull();
+    expect(tokenExpiryWarning(makeJwt({ exp: -1e13 }), now)).toBeNull();
+  });
+
+  it("stays silent outside the window, without exp, or for a non-JWT token", () => {
+    expect(tokenExpiryWarning(makeJwt({ exp: nowSeconds + EXPIRY_WARNING_SECONDS + 1 }), now)).toBeNull();
+    expect(tokenExpiryWarning(makeJwt({ sub: "no-exp" }), now)).toBeNull();
+    expect(tokenExpiryWarning(makeJwt({ exp: "soon" }), now)).toBeNull();
+    expect(tokenExpiryWarning("access-jwt", now)).toBeNull();
+    expect(tokenExpiryWarning("a.!!!.c", now)).toBeNull();
   });
 });

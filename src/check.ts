@@ -10,7 +10,9 @@
  * Output format is human-readable plain text on stdout. Non-zero
  * exit codes signal actionable diagnostics so the subcommand can be
  * piped into a startup script:
- *   - 0: token decoded, base URL parsed, no expiry red flag.
+ *   - 0: token decoded, base URL parsed, not expired. A token that
+ *     expires within EXPIRY_WARNING_SECONDS still exits 0 but reports
+ *     `status: EXPIRES SOON` with the rotate path.
  *   - 1: env validation failed (missing or malformed inputs).
  *   - 2: token decoded but is already expired or has no `exp` claim.
  */
@@ -25,6 +27,13 @@ interface JwtParts {
 const EXIT_OK = 0;
 const EXIT_ENV = 1;
 const EXIT_EXPIRED = 2;
+
+/** Warn when the access token expires within this many seconds (7 days). */
+export const EXPIRY_WARNING_SECONDS = 7 * 24 * 3600;
+
+/** How an operator replaces an expiring delegate token. */
+export const ROTATE_HINT =
+  "create a new AI delegate on the Snapper AI Integration page, set its token as SNAPPER_ACCESS_TOKEN, then deactivate the old delegate";
 
 function decodeBase64UrlJson(segment: string): Record<string, unknown> {
   const padded = segment.replaceAll("-", "+").replaceAll("_", "/");
@@ -116,15 +125,50 @@ function reportToken(
     expired = true;
   } else {
     lines.push(`  exp: ${formatEpoch(exp, now)}`);
-    if (exp <= Math.floor(now.getTime() / 1000)) {
+    const remaining = exp - Math.floor(now.getTime() / 1000);
+    if (remaining <= 0) {
       expired = true;
-      lines.push("  status: EXPIRED — regenerate via Snapper UI");
+      lines.push(`  status: EXPIRED — ${ROTATE_HINT}`);
+    } else if (remaining <= EXPIRY_WARNING_SECONDS) {
+      lines.push(`  status: EXPIRES SOON — ${ROTATE_HINT}`);
     } else {
       lines.push("  status: valid");
     }
   }
   stdout.write(`${lines.join("\n")}\n`);
   return expired;
+}
+
+/**
+ * Build the startup warning for an access token that is expired or
+ * expires within EXPIRY_WARNING_SECONDS.
+ *
+ * Decodes the `exp` claim locally without verifying the signature: the
+ * result only drives a warning, and the backend still authenticates every
+ * request. The message names the expiry time and the rotate path, never
+ * the token itself. Returns null when the token is not a decodable JWT,
+ * has no numeric `exp`, has an `exp` outside the Date range, or is not
+ * close to expiry; `check` reports those cases in detail. A startup
+ * warning must never stop the proxy.
+ */
+export function tokenExpiryWarning(token: string, now: Date): string | null {
+  let exp: number | null;
+  try {
+    exp = pickNumber(splitJwt(token).payload, "exp");
+  } catch {
+    return null;
+  }
+  if (exp === null) return null;
+  const remaining = exp - Math.floor(now.getTime() / 1000);
+  if (remaining > EXPIRY_WARNING_SECONDS) return null;
+  const verb = remaining <= 0 ? "expired" : "expires";
+  let when: string;
+  try {
+    when = formatEpoch(exp, now);
+  } catch {
+    return null;
+  }
+  return `access token ${verb} ${when}: ${ROTATE_HINT}`;
 }
 
 export interface CheckMainArgs {

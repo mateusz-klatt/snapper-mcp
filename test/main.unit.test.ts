@@ -65,6 +65,41 @@ describe.skipIf(!CAN_LISTEN_ON_LOOPBACK)("main — in-process lifecycle", () => 
     expect(stderrText).toContain("snapper");
   });
 
+  it("warns at startup when the access token expires within 7 days, without logging the token", async () => {
+    const now = new Date("2026-12-06T12:00:00Z");
+    const exp = Math.floor(now.getTime() / 1000) + 2 * 86400;
+    const payload = Buffer.from(JSON.stringify({ exp }), "utf8").toString("base64url");
+    const token = `e30.${payload}.sig`;
+    const [stdioTransport] = InMemoryTransport.createLinkedPair();
+    await main({
+      source: baseEnv({ SNAPPER_ACCESS_TOKEN: token }),
+      argv: [],
+      stdioTransport,
+      install: false,
+      now: () => now,
+    });
+
+    expect(stderrText).toContain("access token expires 2026-12-08T12:00:00.000Z (in 2.0d)");
+    expect(stderrText).toContain("AI Integration page");
+    expect(stderrText).not.toContain(token);
+    expect(stderrText).toContain("bridging stdio");
+  });
+
+  it("does not warn at startup for a token far from expiry", async () => {
+    const exp = Math.floor(Date.now() / 1000) + 30 * 86400;
+    const payload = Buffer.from(JSON.stringify({ exp }), "utf8").toString("base64url");
+    const [stdioTransport] = InMemoryTransport.createLinkedPair();
+    await main({
+      source: baseEnv({ SNAPPER_ACCESS_TOKEN: `e30.${payload}.sig` }),
+      argv: [],
+      stdioTransport,
+      install: false,
+    });
+
+    expect(stderrText).not.toContain("access token expire");
+    expect(stderrText).toContain("bridging stdio");
+  });
+
   it("uses process.env, process.argv, and installs handlers when options are omitted", async () => {
     const [stdioTransport] = InMemoryTransport.createLinkedPair();
     const originalArgv = process.argv;
