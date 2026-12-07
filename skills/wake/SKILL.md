@@ -39,7 +39,7 @@ Confirm it actually started, then stop:
    built never to exit:
 
    ```
-   npx -y @mateusz-klatt/snapper-mcp@0.16.0 watch --config="/absolute/path/to/snapper-mcp/data/env.json"
+   npx -y @mateusz-klatt/snapper-mcp@0.17.0 watch --config="/absolute/path/to/snapper-mcp/data/env.json"
    ```
 
    Do not use an ambient `CLAUDE_PLUGIN_DATA` value without
