@@ -62,40 +62,40 @@ jobs:
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "Publishing version: $VERSION"
 
-      - name: Refuse re-publish of existing version
+      - name: Check whether the version is already on npm
+        id: registry
         shell: bash
         env:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
-          # Distinguish "version absent" from transient network/DNS failure.
-          # Query the full version list; only if the fetch succeeds AND the
-          # target version appears in it do we refuse the publish. A network
-          # failure falls through with a warning so the operator retries
-          # instead of being misled into a double-publish attempt.
-          set +e
-          EXISTING=$(npm view "@mateusz-klatt/snapper-mcp" versions --json 2>/tmp/npm_view.err)
-          STATUS=$?
-          set -e
-          if [ "$STATUS" -ne 0 ]; then
-            if grep -qi "code E404" /tmp/npm_view.err; then
-              echo "npm view returned 404 — first-ever publish of @mateusz-klatt/snapper-mcp. Proceeding."
-            else
-              echo "npm view failed with a non-404 error. Refusing to publish to avoid accidental double-publish."
-              cat /tmp/npm_view.err
-              exit 1
+          ERROR_LOG=$(mktemp)
+          trap 'rm -f "$ERROR_LOG"' EXIT
+          if EXISTING=$(npm view "@mateusz-klatt/snapper-mcp" versions --json --prefer-online 2>"$ERROR_LOG"); then
+            PUBLISHED=$(jq -er --arg version "$VERSION" '
+              if type == "array" and length > 0 and all(.[]; type == "string") then
+                (index($version) != null | tostring)
+              else
+                error("Expected npm to return a version list")
+              end
+            ' <<< "$EXISTING")
+            if [ "$PUBLISHED" = true ]; then
+              echo "Version ${VERSION} already exists on npm. Skipping publish."
+              echo "publish=false" >> "$GITHUB_OUTPUT"
+              exit 0
             fi
-          else
-            if echo "$EXISTING" | grep -q "\"${VERSION}\""; then
-              echo "Version ${VERSION} already exists on npm; bump package.json first."
-              exit 1
-            fi
-            echo "Version ${VERSION} not yet on npm — proceeding."
+          elif ! grep -qi "code E404" "$ERROR_LOG"; then
+            echo "Unable to confirm whether version ${VERSION} is on npm. Refusing to publish." >&2
+            cat "$ERROR_LOG" >&2
+            exit 1
           fi
+          echo "Version ${VERSION} is absent from npm. Proceeding with publish."
+          echo "publish=true" >> "$GITHUB_OUTPUT"
 
       - name: npm pack dry-run (file-list audit)
         run: npm pack --dry-run
 
       - name: Publish to npm (public, with provenance)
+        if: steps.registry.outputs.publish == 'true'
         run: npm publish --access public --provenance
 
       - name: Post-publish verification
@@ -103,32 +103,38 @@ jobs:
         env:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
-          # npm registry CDN replication can take up to a few minutes
-          # after a successful publish before the package becomes visible
-          # on the standard registry endpoint. Retry up to 12 times with
-          # 10s backoff (≈ 2 min window) before failing the step.
           ERROR_LOG=$(mktemp)
-          LAST_EXIT_CODE=0
-          for attempt in $(seq 1 12); do
-            if npm view "@mateusz-klatt/snapper-mcp@${VERSION}" version >/dev/null 2>"$ERROR_LOG"; then
-              echo "Package visible on npm registry after ${attempt} attempt(s)."
-              rm -f "$ERROR_LOG"
-              exit 0
+          trap 'rm -f "$ERROR_LOG"' EXIT
+          DEADLINE=$((SECONDS + 600))
+          DELAY=10
+          while :; do
+            if VISIBLE=$(timeout --kill-after=1s 10s npm view "@mateusz-klatt/snapper-mcp@${VERSION}" version \
+              --prefer-online --fetch-retries=0 2>"$ERROR_LOG"); then
+              if [ "$VISIBLE" = "$VERSION" ]; then
+                echo "Version ${VERSION} is visible on the npm registry."
+                exit 0
+              fi
+              printf 'npm view returned %q, expected %q.\n' "$VISIBLE" "$VERSION" >> "$ERROR_LOG"
+            else
+              echo "npm view exited with status $?." >> "$ERROR_LOG"
             fi
-            LAST_EXIT_CODE=$?
-            if [ "${attempt}" -lt 12 ]; then
-              echo "Attempt ${attempt}: registry not yet serving ${VERSION}; sleeping 10s..."
-              sleep 10
+            REMAINING=$((DEADLINE - SECONDS))
+            # Leave time for one final bounded registry request.
+            if (( REMAINING <= 10 )); then
+              break
+            fi
+            if (( DELAY > REMAINING - 10 )); then
+              DELAY=$((REMAINING - 10))
+            fi
+            echo "Registry is not yet serving ${VERSION}. Retrying in ${DELAY}s."
+            sleep "$DELAY"
+            DELAY=$((DELAY * 2))
+            if (( DELAY > 60 )); then
+              DELAY=60
             fi
           done
-          echo "Timed out waiting for registry propagation after ~2 minutes."
-          echo "This does NOT necessarily mean the publish failed — check https://www.npmjs.com/package/@mateusz-klatt/snapper-mcp"
-          echo "Last npm view exit code: ${LAST_EXIT_CODE}"
-          if [ -s "$ERROR_LOG" ]; then
-            echo "Last npm view error output:"
-            cat "$ERROR_LOG"
-          fi
-          rm -f "$ERROR_LOG"
+          echo "Timed out waiting for version ${VERSION} to appear on npm after about 10 minutes." >&2
+          cat "$ERROR_LOG" >&2
           exit 1
 
       - name: Extract CHANGELOG entry for this version
@@ -161,20 +167,30 @@ jobs:
           VERSION: ${{ steps.version.outputs.version }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          # Refuse if the tag already exists — a re-run after publish failure
-          # should be explicit, not silently clobber.
-          if git rev-parse "v${VERSION}" >/dev/null 2>&1; then
-            echo "Tag v${VERSION} already exists locally — aborting to avoid overwrite."
+          TAG="v${VERSION}"
+          REF="refs/tags/${TAG}"
+          if ! REMOTE_REFS=$(git ls-remote --tags origin "$REF" "${REF}^{}"); then
+            echo "Could not check tag ${TAG} on origin." >&2
             exit 1
           fi
-          if git ls-remote --exit-code --tags origin "v${VERSION}" >/dev/null 2>&1; then
-            echo "Tag v${VERSION} already exists on origin — aborting to avoid overwrite."
-            exit 1
+          # An annotated tag advertises both its object and its peeled target.
+          REMOTE_SHA=$(awk -v ref="$REF" '
+            $2 == ref { sha = $1 }
+            $2 == ref "^{}" { peeled = $1 }
+            END { print (peeled ? peeled : sha) }
+          ' <<< "$REMOTE_REFS")
+          if [ -n "$REMOTE_SHA" ]; then
+            if [ "$REMOTE_SHA" != "$GITHUB_SHA" ]; then
+              echo "Tag ${TAG} on origin points to ${REMOTE_SHA}; expected ${GITHUB_SHA}." >&2
+              exit 1
+            fi
+            echo "Tag ${TAG} already points to ${GITHUB_SHA} on origin. Skipping tag creation."
+            exit 0
           fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git tag -a "v${VERSION}" -m "Release v${VERSION}"
-          git push origin "v${VERSION}"
+          git tag -a "$TAG" "$GITHUB_SHA" -m "Release ${TAG}"
+          git push origin "$REF"
 
       - name: Create GitHub Release
         shell: bash
@@ -183,7 +199,43 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           BODY_FILE: ${{ steps.changelog.outputs.body_file }}
         run: |
-          gh release create "v${VERSION}" \
-            --title "v${VERSION}" \
+          TAG="v${VERSION}"
+          if ! TAG_SHA=$(gh api "repos/{owner}/{repo}/commits/refs/tags/${TAG}" --jq .sha); then
+            echo "Could not resolve tag ${TAG} on GitHub." >&2
+            exit 1
+          fi
+          if [ "$TAG_SHA" != "$GITHUB_SHA" ]; then
+            echo "GitHub tag ${TAG} points to ${TAG_SHA}; expected ${GITHUB_SHA}." >&2
+            exit 1
+          fi
+
+          ERROR_LOG=$(mktemp)
+          trap 'rm -f "$ERROR_LOG"' EXIT
+          if TARGET=$(gh release view "$TAG" --json targetCommitish --jq .targetCommitish 2>"$ERROR_LOG"); then
+            if [[ "$TARGET" =~ ^[[:xdigit:]]{40}$ ]]; then
+              TARGET_SHA=${TARGET,,}
+            else
+              ENCODED_TARGET=$(jq -rn --arg target "$TARGET" '$target | @uri')
+              if ! TARGET_SHA=$(gh api "repos/{owner}/{repo}/commits/${ENCODED_TARGET}" --jq .sha); then
+                echo "Could not resolve GitHub release ${TAG} target ${TARGET}." >&2
+                exit 1
+              fi
+            fi
+            if [ "$TARGET_SHA" != "$GITHUB_SHA" ]; then
+              echo "GitHub release ${TAG} targets ${TARGET_SHA}; expected ${GITHUB_SHA}." >&2
+              exit 1
+            fi
+            echo "GitHub release ${TAG} already exists at ${GITHUB_SHA}. Skipping release creation."
+            exit 0
+          fi
+          if [[ $(<"$ERROR_LOG") != 'release not found' ]]; then
+            echo "Could not check whether GitHub release ${TAG} already exists." >&2
+            cat "$ERROR_LOG" >&2
+            exit 1
+          fi
+
+          gh release create "$TAG" \
+            --title "$TAG" \
             --notes-file "${BODY_FILE}" \
+            --target "$GITHUB_SHA" \
             --verify-tag
