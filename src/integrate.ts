@@ -1608,7 +1608,7 @@ export async function integrateMain(options: IntegrateOptions = {}): Promise<num
     const wakeEnabled = parsed.wake ?? true;
     const wakePref: WakePreference =
       parsed.wake === null ? "default" : parsed.wake ? "on" : "off";
-    const packageVersion = options.packageVersion ?? "0.16.0";
+    const packageVersion = options.packageVersion ?? "0.17.0";
 
     for (const client of parsed.clients) {
       const summary = await installSingleClient(client, {

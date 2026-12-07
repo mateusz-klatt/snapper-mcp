@@ -7,12 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.17.0] - 2026-12-07
+
 ### Added
 
 - Warn before the access token expires. `check` and `doctor` report `status: EXPIRES SOON` with the rotate path when `exp` is within 7 days (exit code unchanged), and the proxy logs a startup warning on stderr when the token is expired or expires within 7 days. The token is decoded locally, without a signature check, and is never logged.
 
+### Changed
+
+- Refresh dependencies, including `ws` 8.23.1 and `cross-spawn` 7.1.2.
+
 ### Fixed
 
+- Arm Codex wake for interactive TUI sessions hosted by the `codex app-server` daemon (Codex ≥0.17x). Daemon-peer inspection is Linux-only and requires complete peer accounting and a start-token re-check. macOS and Windows daemon sessions, `exec`, the app-server proxy, and non-TTY sessions fail closed (#277).
+- Retry failed Antigravity wake deliveries and wait for in-flight attempts to finish before shutting down the helper (#261).
 - Prevent concurrent lock ownership during payload publication, live-holder aging, stale-lock cleanup, and repeated owner release. Locks now use complete-payload exclusive hard-link publication, online third-party reclaim is disabled, and owner release is single-flight.
 - Surface required quiescent lock and runtime-data recovery through watch, hook, and wake-worker diagnostics without corrupting stdout protocols or mutating protected state. Existing empty or unparseable runtime data is preserved instead of being replaced with default state. Failed finish persistence or lock release on otherwise normal completion produces a nonzero cleanup failure; an existing operational exception retains precedence. Document orphan temporary-file cleanup, dropped-event availability, PID-reuse and platform limits, and the requirement to quiesce all older writers and hooks before running the patched version.
 
