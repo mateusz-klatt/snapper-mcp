@@ -582,6 +582,9 @@ async function handleCodexHook(params: {
     stateDir: params.stateDir,
     codexPid: check.parent.pid,
     codexStartToken: check.parent.startToken,
+    codexExecutable: params.platform === "darwin"
+      ? path.posix.basename(check.parent.executableName)
+      : check.parent.executableName,
     threadId: canonicalId,
     consumeReservation: params.event === "UserPromptSubmit",
   });

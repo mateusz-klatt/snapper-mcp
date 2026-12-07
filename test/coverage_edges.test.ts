@@ -1468,6 +1468,7 @@ describe.skipIf(!CAN_LISTEN_ON_LOOPBACK)("main proxy wake workers & watch/worker
       stateDir: dir,
       codexPid: 5100,
       codexStartToken: "s5100",
+      codexExecutable: "codex",
       threadId: "77777777-7777-4777-8777-777777777777",
       consumeReservation: false,
     });
@@ -1476,7 +1477,7 @@ describe.skipIf(!CAN_LISTEN_ON_LOOPBACK)("main proxy wake workers & watch/worker
       env: bridgeEnv,
       stateDir: dir,
       logger,
-      isPidAlive: () => true,
+      readProcessIdentity: async () => ({ startToken: "s5100", executableName: "codex" }),
       wsClientFactory: (opts) => {
         activeCodexOpts = opts;
         let finishRun: (() => void) | null = null;
@@ -1506,6 +1507,7 @@ describe.skipIf(!CAN_LISTEN_ON_LOOPBACK)("main proxy wake workers & watch/worker
       stateDir: codexOffDir,
       codexPid: 5101,
       codexStartToken: "s5101",
+      codexExecutable: "codex",
       threadId: "88888888-8888-4888-8888-888888888888",
       consumeReservation: false,
     });
@@ -1515,7 +1517,7 @@ describe.skipIf(!CAN_LISTEN_ON_LOOPBACK)("main proxy wake workers & watch/worker
       env: bridgeEnv,
       stateDir: codexOffDir,
       logger,
-      isPidAlive: () => true,
+      readProcessIdentity: async () => ({ startToken: "s5101", executableName: "codex" }),
       wsClientFactory: (opts) => {
         offCodexOpts = opts;
         let finishRun: (() => void) | null = null;
@@ -1810,6 +1812,7 @@ describe.skipIf(!CAN_LISTEN_ON_LOOPBACK)("main proxy wake workers & watch/worker
       stateDir: codexDir,
       codexPid: 6100,
       codexStartToken: "s6100",
+      codexExecutable: "codex",
       threadId: "88888888-8888-4888-8888-888888888888",
       consumeReservation: false,
     });
@@ -1819,7 +1822,7 @@ describe.skipIf(!CAN_LISTEN_ON_LOOPBACK)("main proxy wake workers & watch/worker
       env: bridgeEnv,
       stateDir: codexDir,
       logger,
-      isPidAlive: () => true,
+      readProcessIdentity: async () => ({ startToken: "s6100", executableName: "codex" }),
       settleMs: 5,
       pollMs: 5000,
       idleProbe: () => Promise.resolve(true),

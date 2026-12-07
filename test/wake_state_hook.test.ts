@@ -72,9 +72,10 @@ describe("wake_state stores", () => {
   });
 
   it("coordinates Codex session binding, reservation, and settlement", async () => {
+    const identity = { startToken: "tok-1", executableName: "codex" };
+    const readProcessIdentity = async () => identity;
     const emptyReserve = await tryReserveCodexWake({
       stateDir: tempDir,
-      isPidAlive: () => true,
       nowMs: 1000,
     });
     expect(emptyReserve.reserved).toBe(false);
@@ -86,13 +87,14 @@ describe("wake_state stores", () => {
       stateDir: tempDir,
       codexPid: 4242,
       codexStartToken: "tok-1",
+      codexExecutable: "codex",
       threadId: threadA,
       consumeReservation: false,
     });
 
     const noPending = await tryReserveCodexWake({
       stateDir: tempDir,
-      isPidAlive: () => true,
+      readProcessIdentity,
       nowMs: 1100,
     });
     expect(noPending.reserved).toBe(false);
@@ -101,14 +103,20 @@ describe("wake_state stores", () => {
 
     const deadPid = await tryReserveCodexWake({
       stateDir: tempDir,
-      isPidAlive: () => false,
+      readProcessIdentity: async () => null,
       nowMs: 1200,
     });
     expect(deadPid.reserved).toBe(false);
 
+    const reusedPid = await tryReserveCodexWake({
+      stateDir: tempDir,
+      readProcessIdentity: async () => ({ ...identity, startToken: "tok-new" }),
+    });
+    expect(reusedPid.reserved).toBe(false);
+
     const res1 = await tryReserveCodexWake({
       stateDir: tempDir,
-      isPidAlive: () => true,
+      readProcessIdentity,
       nowMs: 1300,
     });
     expect(res1.reserved).toBe(true);
@@ -116,7 +124,7 @@ describe("wake_state stores", () => {
 
     const dupReserve = await tryReserveCodexWake({
       stateDir: tempDir,
-      isPidAlive: () => true,
+      readProcessIdentity,
       nowMs: 1400,
     });
     expect(dupReserve.reserved).toBe(false);
@@ -137,7 +145,7 @@ describe("wake_state stores", () => {
 
     const res2 = await tryReserveCodexWake({
       stateDir: tempDir,
-      isPidAlive: () => true,
+      readProcessIdentity,
       nowMs: 1500,
     });
     expect(res2.reserved).toBe(true);
@@ -155,6 +163,7 @@ describe("wake_state stores", () => {
       stateDir: tempDir,
       codexPid: 4242,
       codexStartToken: "tok-1",
+      codexExecutable: "codex",
       threadId: threadA,
       consumeReservation: true,
     });
@@ -165,6 +174,7 @@ describe("wake_state stores", () => {
       stateDir: tempDir,
       codexPid: 4242,
       codexStartToken: "tok-1",
+      codexExecutable: "codex",
       threadId: threadB,
       consumeReservation: false,
     });
@@ -175,7 +185,7 @@ describe("wake_state stores", () => {
     await recordCodexActionableEvent(tempDir);
     const res3 = await tryReserveCodexWake({
       stateDir: tempDir,
-      isPidAlive: () => true,
+      readProcessIdentity,
       nowMs: 2000,
     });
     expect(res3.reserved).toBe(true);
@@ -183,12 +193,32 @@ describe("wake_state stores", () => {
       stateDir: tempDir,
       codexPid: 9999,
       codexStartToken: "tok-restarted",
+      codexExecutable: "codex",
       threadId: threadB,
       consumeReservation: false,
     });
     const restarted = await readCodexWakeState(tempDir);
     expect(restarted.reservationId).toBeNull();
     expect(restarted.deliveredSeq).toBe(restarted.latestSeq);
+  });
+
+  it("requires a fresh hook binding for wake state written without an executable", async () => {
+    const runtimeDir = path.join(tempDir, "runtime");
+    const threadId = "11111111-1111-4111-8111-111111111111";
+    await mkdir(runtimeDir);
+    await writeFile(path.join(runtimeDir, "codex-wake.json"), JSON.stringify({
+      codexPid: 4242, codexStartToken: "tok-1", threadId,
+      latestSeq: 1, deliveredSeq: 0, reservationId: null, reservedAtMs: null,
+    }));
+    const identity = { startToken: "tok-1", executableName: "codex" };
+    const options = { stateDir: tempDir, readProcessIdentity: async () => identity };
+    expect((await tryReserveCodexWake(options)).reserved).toBe(false);
+    await recordCodexSession({
+      stateDir: tempDir, codexPid: 4242, codexStartToken: identity.startToken,
+      codexExecutable: identity.executableName, threadId, consumeReservation: false,
+    });
+    await recordCodexActionableEvent(tempDir);
+    expect((await tryReserveCodexWake(options)).reserved).toBe(true);
   });
 
   it("coordinates Antigravity helper ownership, turn state, reservation, and failure latch", async () => {
@@ -943,6 +973,7 @@ describe("hookMain client handlers", () => {
       [],
       null,
       [
+        tuiSnap,
         {
           pid: 6003,
           startToken: "tok-py",
@@ -976,6 +1007,18 @@ describe("hookMain client handlers", () => {
         stdin: sessionStartPayload(failClosedThread),
         inspector: () => Promise.resolve(daemonSnap),
         daemonClients: () => Promise.resolve(clients),
+      });
+      expect((await readCodexWakeState(stateDir)).threadId).toBeNull();
+    }
+
+    for (const platform of ["darwin", "win32"] as const) {
+      await hookMain({
+        argv: ["--client", "codex", "--event", "SessionStart"],
+        source: codexEnv,
+        platform,
+        stdin: sessionStartPayload(failClosedThread),
+        inspector: async () => daemonSnap,
+        daemonClients: async () => [tuiSnap],
       });
       expect((await readCodexWakeState(stateDir)).threadId).toBeNull();
     }
@@ -1018,18 +1061,19 @@ describe("hookMain client handlers", () => {
     expect(armedState.threadId).toBe(tuiThread);
     expect(armedState.codexPid).toBe(tuiSnap.pid);
     expect(armedState.codexStartToken).toBe(tuiSnap.startToken);
+    expect(armedState.codexExecutable).toBe(tuiSnap.executableName);
 
     // Reservation succeeds while the TUI PID is alive, and fails closed if only the daemon PID remains alive:
     await recordCodexActionableEvent(stateDir);
     const deadTuiRes = await tryReserveCodexWake({
       stateDir,
-      isPidAlive: (pid) => pid === daemonSnap.pid,
+      readProcessIdentity: async (pid) => pid === daemonSnap.pid ? daemonSnap : null,
     });
     expect(deadTuiRes.reserved).toBe(false);
 
     const liveTuiRes = await tryReserveCodexWake({
       stateDir,
-      isPidAlive: (pid) => pid === tuiSnap.pid,
+      readProcessIdentity: async (pid) => pid === tuiSnap.pid ? tuiSnap : null,
     });
     expect(liveTuiRes.reserved).toBe(true);
     expect(liveTuiRes.threadId).toBe(tuiThread);
