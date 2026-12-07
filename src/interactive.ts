@@ -9,7 +9,10 @@
  */
 
 import { execFile } from "node:child_process";
-import { readFile, readlink } from "node:fs/promises";
+import { realpathSync } from "node:fs";
+import { readdir, readFile, readlink } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import { promisify } from "node:util";
 
 import type { ClientName } from "./clients.js";
@@ -47,6 +50,19 @@ export interface InteractiveCheckResult {
 export type ParentProcessInspector = (
   parentPid?: number,
 ) => Promise<ParentProcessSnapshot | null>;
+
+export type DaemonClientInspector = (params: {
+  readonly daemon: ParentProcessSnapshot;
+  readonly socketPath: string;
+  readonly listenUrl: string;
+}) => Promise<readonly ParentProcessSnapshot[] | null>;
+
+export interface InteractiveCheckOptions {
+  readonly source?: NodeJS.ProcessEnv;
+  readonly platform?: NodeJS.Platform;
+  readonly daemonClients?: DaemonClientInspector;
+  readonly armedThreadId?: string;
+}
 
 const AGY_BOOLS: ReadonlySet<string> = new Set([
   "c",
@@ -547,12 +563,25 @@ export function cursorMode(args: readonly string[]): ParsedClientMode {
 const CODEX_BOOLS: ReadonlySet<string> = new Set([
   "full-auto",
   "dangerously-bypass-approvals-and-sandbox",
+  "dangerously-bypass-hook-trust",
+  "approve-for-me",
+  "not-so-yolo",
   "yolo",
   "oss",
   "search",
   "no-alt-screen",
+  "no-daemon",
+  "worktree",
+  "strict-config",
+  "cloud",
   "help",
   "version",
+]);
+
+const CODEX_RESUME_BOOLS: ReadonlySet<string> = new Set([
+  "last",
+  "all",
+  "include-non-interactive",
 ]);
 
 const CODEX_VALUES: ReadonlySet<string> = new Set([
@@ -568,6 +597,9 @@ const CODEX_VALUES: ReadonlySet<string> = new Set([
   "disable",
   "local-provider",
   "color",
+  "remote",
+  "remote-auth-token-env",
+  "env",
 ]);
 
 const CODEX_COMMANDS: ReadonlySet<string> = new Set([
@@ -578,18 +610,52 @@ const CODEX_COMMANDS: ReadonlySet<string> = new Set([
   "logout",
   "mcp",
   "mcp-server",
+  "plugin",
   "app-server",
+  "remote-control",
+  "app",
   "completion",
+  "update",
   "sandbox",
   "debug",
   "apply",
   "a",
+  "archive",
+  "delete",
+  "unarchive",
+  "migrate-rollouts",
+  "migrate-nfs-db",
   "cloud",
+  "exec-server",
   "features",
   "help",
   "queue",
   "doctor",
   "fork",
+]);
+
+const CODEX_APP_SERVER_BOOLS: ReadonlySet<string> = new Set([
+  "remote-control",
+  "managed-daemon",
+  "analytics-default-enabled",
+  "strict-config",
+]);
+
+const CODEX_APP_SERVER_VALUES: ReadonlySet<string> = new Set([
+  "listen",
+  "config",
+  "enable",
+  "disable",
+  "cloud-skills-snapshot",
+  "code-mode-host",
+  "startup-client-info",
+  "ws-auth",
+  "ws-token-file",
+  "ws-token-sha256",
+  "ws-shared-secret-file",
+  "ws-issuer",
+  "ws-audience",
+  "ws-max-clock-skew-seconds",
 ]);
 
 function codexShorts(
@@ -621,13 +687,16 @@ function codexShorts(
 }
 
 export function codexMode(args: readonly string[]): ParsedClientMode {
-  let promptSeen = false;
+  let inResume = false;
+  let resumeLast = false;
+  let positionals = 0;
   let i = 1;
   while (i < args.length) {
     const arg = args[i]!;
+    const maxPos = inResume && !resumeLast ? 2 : 1;
     if (arg === "--") {
       const rest = args.length - (i + 1);
-      return rest === 0 || (!promptSeen && rest === 1) ? "input" : "unknown";
+      return positionals + rest <= maxPos ? "input" : "unknown";
     }
     if (arg === "-") return "unknown";
     if (arg.startsWith("--")) {
@@ -635,8 +704,9 @@ export function codexMode(args: readonly string[]): ParsedClientMode {
       const eqIdx = body.indexOf("=");
       const attached = eqIdx >= 0;
       const name = attached ? body.slice(0, eqIdx) : body;
-      if (CODEX_BOOLS.has(name)) {
+      if (CODEX_BOOLS.has(name) || (inResume && CODEX_RESUME_BOOLS.has(name))) {
         if (attached) return "unknown";
+        if (name === "last") resumeLast = true;
         i += 1;
         continue;
       }
@@ -656,12 +726,193 @@ export function codexMode(args: readonly string[]): ParsedClientMode {
       i = nextIdx + 1;
       continue;
     }
-    if (!promptSeen && CODEX_COMMANDS.has(arg)) return "command";
-    if (promptSeen) return "unknown";
-    promptSeen = true;
+    if (!inResume && positionals === 0) {
+      if (arg === "resume") {
+        inResume = true;
+        i += 1;
+        continue;
+      }
+      if (CODEX_COMMANDS.has(arg)) return "command";
+    }
+    positionals += 1;
+    if (positionals > maxPos) return "unknown";
     i += 1;
   }
+  if (inResume && resumeLast && positionals > 1) return "unknown";
   return "input";
+}
+
+function consumeCodexRootOption(
+  args: readonly string[],
+  index: number,
+): number | null {
+  const arg = args[index]!;
+  if (arg.startsWith("--")) {
+    const body = arg.slice(2);
+    const eqIdx = body.indexOf("=");
+    const attached = eqIdx >= 0;
+    const name = attached ? body.slice(0, eqIdx) : body;
+    if (name === "help" || name === "version") return null;
+    if (CODEX_BOOLS.has(name)) {
+      return attached ? null : index + 1;
+    }
+    if (CODEX_VALUES.has(name)) {
+      if (attached) return index + 1;
+      return index + 1 < args.length ? index + 2 : null;
+    }
+    return null;
+  }
+  const group = arg.slice(1);
+  if (group.includes("h") || group.includes("V")) return null;
+  const [shortMode, nextIdx] = codexShorts(group, args, index);
+  return shortMode === "input" ? nextIdx + 1 : null;
+}
+
+function findCodexSubcommandIndex(
+  args: readonly string[],
+  subcommand: string,
+): number {
+  let i = 1;
+  while (i < args.length) {
+    const arg = args[i]!;
+    if (arg === subcommand) return i;
+    if (!arg.startsWith("-") || arg === "-" || arg === "--") return -1;
+    const next = consumeCodexRootOption(args, i);
+    if (next === null) return -1;
+    i = next;
+  }
+  return -1;
+}
+
+export function codexAppServerUnixListenUrl(
+  args: readonly string[],
+): string | null {
+  const subIdx = findCodexSubcommandIndex(args, "app-server");
+  if (subIdx < 0) return null;
+
+  let listenUrl: string | null = null;
+  let i = subIdx + 1;
+  while (i < args.length) {
+    const arg = args[i]!;
+    if (arg.startsWith("--")) {
+      const body = arg.slice(2);
+      const eqIdx = body.indexOf("=");
+      const attached = eqIdx >= 0;
+      const name = attached ? body.slice(0, eqIdx) : body;
+      if (CODEX_APP_SERVER_BOOLS.has(name)) {
+        if (attached) return null;
+        i += 1;
+        continue;
+      }
+      if (CODEX_APP_SERVER_VALUES.has(name)) {
+        const val = attached ? body.slice(eqIdx + 1) : args[i + 1];
+        if (val === undefined) return null;
+        if (name === "listen") listenUrl = val;
+        i += attached ? 1 : 2;
+        continue;
+      }
+      return null;
+    }
+    if (arg === "-c") {
+      if (i + 1 >= args.length) return null;
+      i += 2;
+      continue;
+    }
+    if (arg.startsWith("-c") && arg.length > 2) {
+      i += 1;
+      continue;
+    }
+    return null;
+  }
+
+  if (listenUrl === null || !listenUrl.startsWith("unix://")) return null;
+  if (listenUrl === "unix://") return listenUrl;
+  return listenUrl.slice("unix://".length).trim().length > 0 ? listenUrl : null;
+}
+
+export function isCodexDaemonUpdateLoop(args: readonly string[]): boolean {
+  const subIdx = findCodexSubcommandIndex(args, "app-server");
+  return (
+    subIdx >= 0 &&
+    args[subIdx + 1] === "daemon" &&
+    args[subIdx + 2] === "pid-update-loop"
+  );
+}
+
+export function extractCodexQueueThread(args: readonly string[]): string | null {
+  const subIdx = findCodexSubcommandIndex(args, "queue");
+  if (subIdx < 0) return null;
+  for (let i = subIdx + 1; i < args.length; i += 1) {
+    const arg = args[i]!;
+    if (arg === "--thread") {
+      const val = args[i + 1];
+      return typeof val === "string" && val.trim().length > 0
+        ? val.trim().toLowerCase()
+        : null;
+    }
+    if (arg.startsWith("--thread=")) {
+      const val = arg.slice("--thread=".length).trim();
+      return val.length > 0 ? val.toLowerCase() : null;
+    }
+  }
+  return null;
+}
+
+function resolveBasePathForPlatform(
+  raw: string,
+  platform: NodeJS.Platform,
+): string | null {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) return null;
+  const pathImpl = platform === "win32" ? path.win32 : path.posix;
+  if (pathImpl.isAbsolute(trimmed)) {
+    return pathImpl.normalize(trimmed);
+  }
+  return platform === process.platform ? pathImpl.resolve(trimmed) : null;
+}
+
+function resolveCodexHomeForPlatform(
+  source: NodeJS.ProcessEnv,
+  platform: NodeJS.Platform,
+): string | null {
+  const explicit = source["CODEX_HOME"];
+  if (typeof explicit === "string" && explicit.trim().length > 0) {
+    return resolveBasePathForPlatform(explicit, platform);
+  }
+  const homeRaw =
+    platform === "win32"
+      ? (source["USERPROFILE"] ?? source["HOME"])
+      : (source["HOME"] ?? source["USERPROFILE"]);
+  const fallback =
+    typeof homeRaw === "string" && homeRaw.trim().length > 0
+      ? homeRaw
+      : platform === process.platform
+        ? os.homedir()
+        : "";
+  const resolvedHome = resolveBasePathForPlatform(fallback, platform);
+  if (resolvedHome === null) return null;
+  const pathImpl = platform === "win32" ? path.win32 : path.posix;
+  return pathImpl.join(resolvedHome, ".codex");
+}
+
+export function resolveCodexAppServerSocketPath(
+  listenUrl: string,
+  source: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): string | null {
+  if (!listenUrl.startsWith("unix://")) return null;
+  const pathImpl = platform === "win32" ? path.win32 : path.posix;
+  const rawPath = listenUrl.slice("unix://".length);
+  if (rawPath.length > 0) {
+    return pathImpl.isAbsolute(rawPath) ? pathImpl.normalize(rawPath) : null;
+  }
+  const codexHome = resolveCodexHomeForPlatform(source, platform);
+  if (codexHome === null) return null;
+  return pathImpl.join(
+    codexHome,
+    "app-server-control",
+    "app-server-control.sock",
+  );
 }
 
 const SHELL_WRAPPERS: ReadonlySet<string> = new Set([
@@ -974,6 +1225,55 @@ export function splitWindowsCommandLine(line: string): string[] | null {
   return args.length > 0 ? args : null;
 }
 
+interface Win32ProcessRecord {
+  readonly ProcessId?: unknown;
+  readonly ParentProcessId?: unknown;
+  readonly SessionId?: unknown;
+  readonly ExecutablePath?: unknown;
+  readonly CommandLine?: unknown;
+  readonly CreationDate?: unknown;
+}
+
+function parseWin32ProcessRecord(
+  parsed: Win32ProcessRecord,
+  fallbackPid?: number,
+): ParentProcessSnapshot | null {
+  const pid =
+    typeof parsed.ProcessId === "number" && Number.isInteger(parsed.ProcessId)
+      ? parsed.ProcessId
+      : fallbackPid;
+  if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0) {
+    return null;
+  }
+  const cmdLine = typeof parsed.CommandLine === "string" ? parsed.CommandLine : "";
+  const argv = splitWindowsCommandLine(cmdLine);
+  if (argv === null) return null;
+  const startToken =
+    typeof parsed.CreationDate === "string" && parsed.CreationDate.trim().length > 0
+      ? parsed.CreationDate.trim()
+      : String(pid);
+  const exePath =
+    typeof parsed.ExecutablePath === "string" && parsed.ExecutablePath.trim().length > 0
+      ? parsed.ExecutablePath.trim()
+      : argv[0]!;
+  const ppid =
+    typeof parsed.ParentProcessId === "number" && Number.isInteger(parsed.ParentProcessId)
+      ? parsed.ParentProcessId
+      : 0;
+  const sessionId =
+    typeof parsed.SessionId === "number" && Number.isInteger(parsed.SessionId)
+      ? parsed.SessionId
+      : 0;
+  return {
+    pid,
+    ppid,
+    startToken,
+    executableName: exePath,
+    argv,
+    readsTerminal: sessionId > 0,
+  };
+}
+
 export async function inspectWin32Process(
   pid: number,
   execRunner: ExecCommandRunner = defaultExecRunner,
@@ -990,40 +1290,8 @@ export async function inspectWin32Process(
     );
     const trimmed = stdout.trim();
     if (trimmed.length === 0) return null;
-    const parsed = JSON.parse(trimmed) as {
-      readonly ParentProcessId?: unknown;
-      readonly SessionId?: unknown;
-      readonly ExecutablePath?: unknown;
-      readonly CommandLine?: unknown;
-      readonly CreationDate?: unknown;
-    };
-    const cmdLine = typeof parsed.CommandLine === "string" ? parsed.CommandLine : "";
-    const argv = splitWindowsCommandLine(cmdLine);
-    if (argv === null) return null;
-    const startToken =
-      typeof parsed.CreationDate === "string" && parsed.CreationDate.trim().length > 0
-        ? parsed.CreationDate.trim()
-        : String(pid);
-    const exePath =
-      typeof parsed.ExecutablePath === "string" && parsed.ExecutablePath.trim().length > 0
-        ? parsed.ExecutablePath.trim()
-        : argv[0]!;
-    const ppid =
-      typeof parsed.ParentProcessId === "number" && Number.isInteger(parsed.ParentProcessId)
-        ? parsed.ParentProcessId
-        : 0;
-    const sessionId =
-      typeof parsed.SessionId === "number" && Number.isInteger(parsed.SessionId)
-        ? parsed.SessionId
-        : 0;
-    return {
-      pid,
-      ppid,
-      startToken,
-      executableName: exePath,
-      argv,
-      readsTerminal: sessionId > 0,
-    };
+    const parsed = JSON.parse(trimmed) as Win32ProcessRecord;
+    return parseWin32ProcessRecord(parsed, pid);
   } catch {
     return null;
   }
@@ -1085,9 +1353,478 @@ function parserForClient(client: ClientName): (args: readonly string[]) => Parse
   }
 }
 
+function safeRealpath(candidate: string): string | null {
+  try {
+    return realpathSync(candidate);
+  } catch {
+    return null;
+  }
+}
+
+function candidateSocketPaths(
+  socketPath: string,
+  platform: NodeJS.Platform,
+): ReadonlySet<string> {
+  const candidates = new Set<string>([socketPath]);
+  if (platform === process.platform) {
+    const directReal = safeRealpath(socketPath);
+    if (directReal !== null) candidates.add(directReal);
+    const sockDir = path.dirname(socketPath);
+    const homeDir = path.dirname(sockDir);
+    const realHome = safeRealpath(homeDir);
+    if (realHome !== null) {
+      candidates.add(
+        path.join(realHome, path.basename(sockDir), path.basename(socketPath)),
+      );
+    }
+  }
+  return candidates;
+}
+
+interface ParsedSsUnixRow {
+  readonly localAddr: string;
+  readonly localPort: string;
+  readonly peerAddr: string;
+  readonly peerPort: string;
+  readonly pids: readonly number[];
+}
+
+function parseLinuxSsLine(rawLine: string): ParsedSsUnixRow | null {
+  const line = rawLine.trim();
+  if (line.length === 0) return null;
+  const usersIdx = line.indexOf("users:((");
+  const addrSection = (usersIdx >= 0 ? line.slice(0, usersIdx) : line).trim();
+  const usersSection = usersIdx >= 0 ? line.slice(usersIdx) : "";
+
+  const pids: number[] = [];
+  for (const match of usersSection.matchAll(/\bpid=(\d+)\b/g)) {
+    const pid = Number(match[1]);
+    if (Number.isInteger(pid) && pid > 0 && !pids.includes(pid)) {
+      pids.push(pid);
+    }
+  }
+
+  const headMatch = /^(?:u_\w+\s+)?ESTAB\s+\d+\s+\d+\s+(.+)$/.exec(addrSection);
+  if (headMatch === null) return null;
+  const peerPortMatch = /^(.+?)\s+(\S+)$/.exec(headMatch[1]!.trim());
+  if (peerPortMatch === null) return null;
+
+  const beforePeerPort = peerPortMatch[1]!.trim();
+  const peerPort = peerPortMatch[2]!;
+
+  if (/\s+\*$/.test(beforePeerPort)) {
+    const withoutStar = beforePeerPort.replace(/\s+\*$/, "");
+    const localMatch = /^(.+?)\s+(\S+)$/.exec(withoutStar);
+    if (localMatch === null) return null;
+    return {
+      localAddr: localMatch[1]!.trim(),
+      localPort: localMatch[2]!,
+      peerAddr: "*",
+      peerPort,
+      pids,
+    };
+  }
+
+  const starPrefix = /^\*\s+(\S+)\s+(.+)$/.exec(beforePeerPort);
+  if (starPrefix !== null) {
+    return {
+      localAddr: "*",
+      localPort: starPrefix[1]!,
+      peerAddr: starPrefix[2]!.trim(),
+      peerPort,
+      pids,
+    };
+  }
+
+  return null;
+}
+
+export function parseLinuxSsUnixPeerPids(
+  ssOutput: string,
+  daemonPid: number,
+  socketPaths: ReadonlySet<string>,
+): number[] | null {
+  const rows: ParsedSsUnixRow[] = [];
+  for (const rawLine of ssOutput.split(/\r?\n/)) {
+    const parsed = parseLinuxSsLine(rawLine);
+    if (parsed !== null) rows.push(parsed);
+  }
+
+  const serverLocalPorts = new Set<string>();
+  const expectedClientPorts = new Set<string>();
+  for (const row of rows) {
+    if (
+      row.pids.includes(daemonPid) &&
+      socketPaths.has(row.localAddr) &&
+      row.peerPort !== "*" &&
+      row.peerPort !== "0"
+    ) {
+      serverLocalPorts.add(row.localPort);
+      expectedClientPorts.add(row.peerPort);
+    }
+  }
+
+  const clientPids = new Set<number>();
+  for (const row of rows) {
+    const matchedByPort =
+      expectedClientPorts.has(row.localPort) &&
+      (row.peerPort === "*" || serverLocalPorts.has(row.peerPort));
+    const matchedByPath =
+      !row.pids.includes(daemonPid) && socketPaths.has(row.peerAddr);
+    if (!matchedByPort && !matchedByPath) continue;
+
+    const peerPids = row.pids.filter((p) => p !== daemonPid);
+    if (peerPids.length === 0) return null;
+    for (const pid of peerPids) clientPids.add(pid);
+  }
+  return [...clientPids];
+}
+
+function extractCodexHomeFromProcEnviron(environRaw: Buffer): string | null {
+  let codexHome: string | null = null;
+  let homeDir: string | null = null;
+  for (const entry of environRaw.toString("utf8").split("\0")) {
+    if (entry.startsWith("CODEX_HOME=")) {
+      const val = entry.slice("CODEX_HOME=".length).trim();
+      if (val.length > 0) codexHome = val;
+    } else if (entry.startsWith("HOME=")) {
+      const val = entry.slice("HOME=".length).trim();
+      if (val.length > 0) homeDir = val;
+    }
+  }
+  if (codexHome !== null) return path.posix.normalize(codexHome);
+  if (homeDir !== null) return path.posix.join(path.posix.normalize(homeDir), ".codex");
+  return null;
+}
+
+export async function inspectLinuxProcCodexClients(
+  daemonPid: number,
+  expectedCodexHome: string,
+  procRoot = "/proc",
+): Promise<ParentProcessSnapshot[] | null> {
+  let entries: string[];
+  try {
+    entries = await readdir(procRoot);
+  } catch {
+    return null;
+  }
+
+  const expectedHomes = new Set<string>([path.posix.normalize(expectedCodexHome)]);
+  const realExpected = safeRealpath(expectedCodexHome);
+  if (realExpected !== null) expectedHomes.add(path.posix.normalize(realExpected));
+
+  const clients: ParentProcessSnapshot[] = [];
+  for (const entry of entries) {
+    if (!/^\d+$/.test(entry)) continue;
+    const pid = Number(entry);
+    if (!Number.isInteger(pid) || pid <= 1 || pid === daemonPid) continue;
+    const snap = await inspectLinuxProcess(pid, procRoot);
+    if (
+      snap === null ||
+      !matchesExpectedExecutable("codex", snap.executableName, snap.argv[0]) ||
+      isCodexDaemonUpdateLoop(snap.argv)
+    ) {
+      continue;
+    }
+    const envRaw = await readFile(`${procRoot}/${pid}/environ`).catch(() => null);
+    if (envRaw === null) continue;
+    const procHome = extractCodexHomeFromProcEnviron(envRaw);
+    if (procHome === null) continue;
+    const realProcHome = safeRealpath(procHome);
+    const homeMatches =
+      expectedHomes.has(procHome) ||
+      (realProcHome !== null && expectedHomes.has(path.posix.normalize(realProcHome)));
+    if (!homeMatches) continue;
+
+    if (codexAppServerUnixListenUrl(snap.argv) !== null) {
+      return null;
+    }
+    clients.push(snap);
+  }
+  return clients;
+}
+
+interface LsofSocketRecord {
+  readonly pid: number;
+  readonly device: string | null;
+  readonly name: string | null;
+}
+
+function splitLsofSocketName(name: string): {
+  readonly pathPart: string;
+  readonly peerDevice: string | null;
+} {
+  const arrowIdx = name.indexOf("->0x");
+  if (arrowIdx < 0) return { pathPart: name, peerDevice: null };
+  return {
+    pathPart: name.slice(0, arrowIdx),
+    peerDevice: name.slice(arrowIdx + 2).trim().toLowerCase(),
+  };
+}
+
+function collectLsofRecords(lsofOutput: string): LsofSocketRecord[] {
+  const records: LsofSocketRecord[] = [];
+  let currentPid = 0;
+  let inFd = false;
+  let currentDevice: string | null = null;
+  let currentName: string | null = null;
+
+  const flush = (): void => {
+    if (inFd && currentPid > 0) {
+      records.push({ pid: currentPid, device: currentDevice, name: currentName });
+    }
+    inFd = false;
+    currentDevice = null;
+    currentName = null;
+  };
+
+  for (const line of lsofOutput.split(/\r?\n/)) {
+    if (line.length < 2) continue;
+    const tag = line[0]!;
+    const val = line.slice(1);
+    if (tag === "p") {
+      flush();
+      const parsedPid = Number(val);
+      currentPid = Number.isInteger(parsedPid) && parsedPid > 0 ? parsedPid : 0;
+    } else if (tag === "f") {
+      flush();
+      inFd = true;
+    } else if (tag === "d" && inFd) {
+      currentDevice = val.trim();
+    } else if (tag === "n" && inFd) {
+      currentName = val.trim();
+    }
+  }
+  flush();
+  return records;
+}
+
+export function parseDarwinLsofUnixPeerPids(
+  lsofOutput: string,
+  daemonPid: number,
+  socketPaths: ReadonlySet<string>,
+): number[] {
+  const records = collectLsofRecords(lsofOutput);
+  const daemonDevices = new Set<string>();
+  const daemonPeerDevices = new Set<string>();
+
+  for (const rec of records) {
+    if (rec.pid !== daemonPid || rec.name === null) continue;
+    const { pathPart, peerDevice } = splitLsofSocketName(rec.name);
+    if (!socketPaths.has(pathPart)) continue;
+    if (rec.device !== null && rec.device.toLowerCase().startsWith("0x")) {
+      daemonDevices.add(rec.device.toLowerCase());
+    }
+    if (peerDevice !== null) {
+      daemonPeerDevices.add(peerDevice);
+    }
+  }
+
+  const clientPids = new Set<number>();
+  for (const rec of records) {
+    if (rec.pid === daemonPid || rec.name === null) continue;
+    const { pathPart, peerDevice } = splitLsofSocketName(rec.name);
+    const devLower = rec.device?.toLowerCase() ?? null;
+    const matched =
+      (peerDevice !== null && daemonDevices.has(peerDevice)) ||
+      (devLower !== null && daemonPeerDevices.has(devLower)) ||
+      (pathPart.length > 0 && socketPaths.has(pathPart));
+    if (matched) clientPids.add(rec.pid);
+  }
+  return [...clientPids];
+}
+
+export function parseWin32CodexClientSnapshots(
+  jsonOutput: string,
+  daemonPid: number,
+): ParentProcessSnapshot[] | null {
+  const trimmed = jsonOutput.trim();
+  if (trimmed.length === 0) return [];
+  let rawItems: unknown[];
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    rawItems = Array.isArray(parsed) ? parsed : [parsed];
+  } catch {
+    return null;
+  }
+
+  const clients: ParentProcessSnapshot[] = [];
+  for (const item of rawItems) {
+    if (item === null || typeof item !== "object" || Array.isArray(item)) {
+      return null;
+    }
+    const snap = parseWin32ProcessRecord(item);
+    if (snap === null) return null;
+    if (snap.pid === daemonPid || isCodexDaemonUpdateLoop(snap.argv)) {
+      continue;
+    }
+    if (codexAppServerUnixListenUrl(snap.argv) !== null) {
+      return null;
+    }
+    clients.push(snap);
+  }
+  return clients;
+}
+
+async function resolveSnapshotsForPids(
+  pids: readonly number[] | null,
+  lookup: (pid: number) => Promise<ParentProcessSnapshot | null>,
+): Promise<readonly ParentProcessSnapshot[] | null> {
+  if (pids === null) return null;
+  if (pids.length === 0) return [];
+  const snapshots = await Promise.all(pids.map((pid) => lookup(pid)));
+  const resolved: ParentProcessSnapshot[] = [];
+  for (const snap of snapshots) {
+    if (snap === null) return null;
+    resolved.push(snap);
+  }
+  return resolved;
+}
+
+async function runFirstAvailableCommand(
+  candidates: readonly string[],
+  args: readonly string[],
+  timeoutMs: number,
+  execRunner: ExecCommandRunner,
+): Promise<string | null> {
+  for (const file of candidates) {
+    try {
+      return await execRunner(file, args, timeoutMs);
+    } catch {
+      // Try next executable candidate.
+    }
+  }
+  return null;
+}
+
+export async function inspectCodexDaemonClients(
+  params: {
+    readonly daemon: ParentProcessSnapshot;
+    readonly socketPath: string;
+    readonly listenUrl: string;
+  },
+  options: {
+    readonly source?: NodeJS.ProcessEnv;
+    readonly platform?: NodeJS.Platform;
+    readonly execRunner?: ExecCommandRunner;
+    readonly procRoot?: string;
+  } = {},
+): Promise<readonly ParentProcessSnapshot[] | null> {
+  const source = options.source ?? process.env;
+  const platform = options.platform ?? process.platform;
+  const execRunner = options.execRunner ?? defaultExecRunner;
+  const procRoot = options.procRoot ?? "/proc";
+  const socketPaths = candidateSocketPaths(params.socketPath, platform);
+
+  if (platform === "linux") {
+    const ssOut = await runFirstAvailableCommand(
+      ["ss", "/usr/bin/ss", "/bin/ss", "/usr/sbin/ss", "/sbin/ss"],
+      ["-H", "-x", "-p"],
+      1_000,
+      execRunner,
+    );
+    if (ssOut !== null) {
+      const pids = parseLinuxSsUnixPeerPids(ssOut, params.daemon.pid, socketPaths);
+      return resolveSnapshotsForPids(pids, (pid) => inspectLinuxProcess(pid, procRoot));
+    }
+    if (params.listenUrl !== "unix://") return null;
+    const codexHome = resolveCodexHomeForPlatform(source, platform);
+    if (codexHome === null) return null;
+    return inspectLinuxProcCodexClients(params.daemon.pid, codexHome, procRoot);
+  }
+
+  if (platform === "darwin") {
+    const lsofOut = await runFirstAvailableCommand(
+      ["lsof", "/usr/sbin/lsof"],
+      ["-nP", "-U", "-F", "pfdn"],
+      1_000,
+      execRunner,
+    );
+    if (lsofOut === null) return null;
+    const pids = parseDarwinLsofUnixPeerPids(lsofOut, params.daemon.pid, socketPaths);
+    return resolveSnapshotsForPids(pids, (pid) => inspectDarwinProcess(pid, execRunner));
+  }
+
+  if (platform === "win32") {
+    const script =
+      "Get-CimInstance Win32_Process -Filter \"Name='codex.exe' OR Name='codex'\" | " +
+      "Select-Object ProcessId,ParentProcessId,SessionId,ExecutablePath,CommandLine,CreationDate | " +
+      "ConvertTo-Json -Compress";
+    try {
+      const stdout = await execRunner(
+        "powershell.exe",
+        ["-NoProfile", "-NonInteractive", "-Command", script],
+        1_500,
+      );
+      return parseWin32CodexClientSnapshots(stdout, params.daemon.pid);
+    } catch {
+      return null;
+    }
+  }
+
+  return null;
+}
+
+async function checkCodexAppServerInteractive(
+  daemon: ParentProcessSnapshot,
+  listenUrl: string,
+  options: InteractiveCheckOptions,
+): Promise<InteractiveCheckResult> {
+  const source = options.source ?? process.env;
+  const platform = options.platform ?? process.platform;
+  const socketPath = resolveCodexAppServerSocketPath(listenUrl, source, platform);
+  if (socketPath === null) {
+    return { interactive: false, reason: "subcommand", parent: daemon };
+  }
+  const clientInspector: DaemonClientInspector =
+    options.daemonClients ??
+    ((p) => inspectCodexDaemonClients(p, { source, platform }));
+  const clients = await clientInspector({ daemon, socketPath, listenUrl });
+  if (clients === null || clients.length === 0) {
+    return { interactive: false, reason: "no interactive codex client", parent: daemon };
+  }
+
+  const seenPids = new Set<number>();
+  const verified: ParentProcessSnapshot[] = [];
+  for (const clientSnap of clients) {
+    if (clientSnap.argv.length === 0) {
+      return { interactive: false, reason: "arguments unreadable", parent: clientSnap };
+    }
+    if (!matchesExpectedExecutable("codex", clientSnap.executableName, clientSnap.argv[0])) {
+      return { interactive: false, reason: "no codex process", parent: clientSnap };
+    }
+    const clientMode = codexMode(clientSnap.argv);
+    if (clientMode === "command") {
+      if (
+        options.armedThreadId !== undefined &&
+        extractCodexQueueThread(clientSnap.argv) === options.armedThreadId
+      ) {
+        continue;
+      }
+      return { interactive: false, reason: "subcommand", parent: clientSnap };
+    }
+    if (clientMode !== "input") {
+      return { interactive: false, reason: "unknown argument", parent: clientSnap };
+    }
+    if (!clientSnap.readsTerminal) {
+      return { interactive: false, reason: "input is not a terminal", parent: clientSnap };
+    }
+    if (!seenPids.has(clientSnap.pid)) {
+      seenPids.add(clientSnap.pid);
+      verified.push(clientSnap);
+    }
+  }
+
+  if (verified.length !== 1) {
+    return { interactive: false, reason: "ambiguous codex clients", parent: daemon };
+  }
+  return { interactive: true, reason: "", parent: verified[0]! };
+}
+
 export async function checkInteractiveSession(
   client: ClientName,
   inspector: ParentProcessInspector = inspectParentProcess,
+  options: InteractiveCheckOptions = {},
 ): Promise<InteractiveCheckResult> {
   const parent = await inspector();
   if (parent === null || parent.argv.length === 0) {
@@ -1101,6 +1838,12 @@ export async function checkInteractiveSession(
     return { interactive: false, reason: "print mode", parent };
   }
   if (mode === "command") {
+    if (client === "codex") {
+      const listenUrl = codexAppServerUnixListenUrl(parent.argv);
+      if (listenUrl !== null) {
+        return checkCodexAppServerInteractive(parent, listenUrl, options);
+      }
+    }
     return { interactive: false, reason: "subcommand", parent };
   }
   if (mode === "unknown") {

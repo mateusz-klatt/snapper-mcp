@@ -1,5 +1,5 @@
 import { EventEmitter } from "node:events";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
@@ -16,16 +16,25 @@ import {
 import {
   agyMode,
   checkInteractiveSession,
+  codexAppServerUnixListenUrl,
   codexMode,
   cursorMode,
+  extractCodexQueueThread,
   grokMode,
+  inspectCodexDaemonClients,
   inspectDarwinProcess,
+  inspectLinuxProcCodexClients,
   inspectLinuxProcess,
   inspectParentProcess,
   inspectWin32Process,
+  isCodexDaemonUpdateLoop,
   kimiMode,
   matchesExpectedExecutable,
+  parseDarwinLsofUnixPeerPids,
+  parseLinuxSsUnixPeerPids,
   parseLinuxStat,
+  parseWin32CodexClientSnapshots,
+  resolveCodexAppServerSocketPath,
   splitPosixCommandLine,
   splitWindowsCommandLine,
   walkNearestAncestor,
@@ -155,6 +164,43 @@ describe("interactive argv grammars & process inspection", () => {
     expect(codexMode(["codex", "-z"])).toBe("unknown");
     expect(codexMode(["codex", "-"])).toBe("unknown");
     expect(codexMode(["codex", "p1", "p2"])).toBe("unknown");
+    expect(
+      codexMode([
+        "codex",
+        "--no-daemon",
+        "--worktree",
+        "--approve-for-me",
+        "--not-so-yolo",
+        "--dangerously-bypass-hook-trust",
+        "--strict-config",
+        "--cloud",
+        "--remote",
+        "unix://",
+        "--remote-auth-token-env",
+        "CODEX_TOKEN",
+        "--env",
+        "env-1",
+      ]),
+    ).toBe("input");
+    expect(codexMode(["codex", "resume"])).toBe("input");
+    expect(codexMode(["codex", "resume", "--last", "continue work"])).toBe("input");
+    expect(
+      codexMode([
+        "codex",
+        "resume",
+        "--all",
+        "--include-non-interactive",
+        "sess-1",
+        "continue work",
+      ]),
+    ).toBe("input");
+    expect(codexMode(["codex", "resume", "--last", "sess-1", "extra"])).toBe("unknown");
+    expect(codexMode(["codex", "resume", "sess-1", "p1", "p2"])).toBe("unknown");
+    expect(codexMode(["codex", "resume", "--last=true"])).toBe("unknown");
+    expect(codexMode(["codex", "app-server", "--listen", "unix://"])).toBe("command");
+    expect(codexMode(["codex", "app-server", "proxy"])).toBe("command");
+    expect(codexMode(["codex", "plugin", "list"])).toBe("command");
+    expect(codexMode(["codex", "remote-control"])).toBe("command");
   });
 
   it("splits POSIX command lines with single quotes, double quotes, and escapes", async () => {
@@ -387,6 +433,513 @@ describe("interactive argv grammars & process inspection", () => {
         }))
       ).interactive,
     ).toBe(true);
+  });
+
+  it("parses Codex app-server unix listen URLs, helper subcommands, and control socket paths", () => {
+    expect(
+      codexAppServerUnixListenUrl([
+        "codex",
+        "-c",
+        "k=v",
+        "--enable",
+        "codex_hooks",
+        "--remote=unix://",
+        "--no-daemon",
+        "app-server",
+        "--remote-control",
+        "--managed-daemon",
+        "--analytics-default-enabled",
+        "-c",
+        "features.codex_hooks=true",
+        "-cmodel=gpt-5",
+        "--listen",
+        "unix://",
+      ]),
+    ).toBe("unix://");
+    expect(
+      codexAppServerUnixListenUrl([
+        "codex",
+        "app-server",
+        "--listen=unix:///tmp/custom-codex.sock",
+      ]),
+    ).toBe("unix:///tmp/custom-codex.sock");
+
+    expect(codexAppServerUnixListenUrl(["codex"])).toBeNull();
+    expect(codexAppServerUnixListenUrl(["codex", "--help", "app-server", "--listen", "unix://"])).toBeNull();
+    expect(codexAppServerUnixListenUrl(["codex", "-h", "app-server", "--listen", "unix://"])).toBeNull();
+    expect(codexAppServerUnixListenUrl(["codex", "--no-daemon=true", "app-server"])).toBeNull();
+    expect(codexAppServerUnixListenUrl(["codex", "--model"])).toBeNull();
+    expect(codexAppServerUnixListenUrl(["codex", "--bogus", "app-server"])).toBeNull();
+    expect(codexAppServerUnixListenUrl(["codex", "-z", "app-server"])).toBeNull();
+    expect(codexAppServerUnixListenUrl(["codex", "--", "app-server"])).toBeNull();
+    expect(codexAppServerUnixListenUrl(["codex", "app-server"])).toBeNull();
+    expect(codexAppServerUnixListenUrl(["codex", "app-server", "proxy"])).toBeNull();
+    expect(codexAppServerUnixListenUrl(["codex", "app-server", "--remote-control=true"])).toBeNull();
+    expect(codexAppServerUnixListenUrl(["codex", "app-server", "--listen"])).toBeNull();
+    expect(codexAppServerUnixListenUrl(["codex", "app-server", "--stdio"])).toBeNull();
+    expect(codexAppServerUnixListenUrl(["codex", "app-server", "-c"])).toBeNull();
+    expect(codexAppServerUnixListenUrl(["codex", "app-server", "--listen", "stdio://"])).toBeNull();
+    expect(codexAppServerUnixListenUrl(["codex", "app-server", "--listen", "ws://127.0.0.1:9000"])).toBeNull();
+    expect(codexAppServerUnixListenUrl(["codex", "app-server", "--listen", "unix://   "])).toBeNull();
+
+    expect(
+      isCodexDaemonUpdateLoop([
+        "codex",
+        "app-server",
+        "daemon",
+        "pid-update-loop",
+        "--daemon-pid",
+        "42",
+      ]),
+    ).toBe(true);
+    expect(isCodexDaemonUpdateLoop(["codex", "app-server", "proxy"])).toBe(false);
+
+    expect(
+      extractCodexQueueThread([
+        "codex",
+        "queue",
+        "--thread",
+        "ABCDEF00-1111-4111-8111-111111111111",
+        "--message",
+        "hi",
+      ]),
+    ).toBe("abcdef00-1111-4111-8111-111111111111");
+    expect(
+      extractCodexQueueThread([
+        "codex",
+        "queue",
+        "--thread=ABCDEF00-2222-4222-8222-222222222222",
+      ]),
+    ).toBe("abcdef00-2222-4222-8222-222222222222");
+    expect(extractCodexQueueThread(["codex", "queue", "--thread"])).toBeNull();
+    expect(extractCodexQueueThread(["codex", "queue", "--thread="])).toBeNull();
+    expect(extractCodexQueueThread(["codex", "queue", "--resume"])).toBeNull();
+    expect(extractCodexQueueThread(["codex", "exec", "task"])).toBeNull();
+
+    expect(
+      resolveCodexAppServerSocketPath("unix://", { CODEX_HOME: "/var/codex" }, "linux"),
+    ).toBe("/var/codex/app-server-control/app-server-control.sock");
+    expect(
+      resolveCodexAppServerSocketPath("unix://", { HOME: "/home/dev" }, "linux"),
+    ).toBe("/home/dev/.codex/app-server-control/app-server-control.sock");
+    expect(
+      resolveCodexAppServerSocketPath("unix://", { USERPROFILE: "C:\\Users\\dev" }, "win32"),
+    ).toBe("C:\\Users\\dev\\.codex\\app-server-control\\app-server-control.sock");
+    expect(
+      resolveCodexAppServerSocketPath("unix:///tmp/my.sock", {}, "linux"),
+    ).toBe("/tmp/my.sock");
+    expect(resolveCodexAppServerSocketPath("unix://relative.sock", {}, "linux")).toBeNull();
+    expect(resolveCodexAppServerSocketPath("ws://127.0.0.1:9000", {}, "linux")).toBeNull();
+    expect(resolveCodexAppServerSocketPath("unix://", {}, "aix")).toBeNull();
+    expect(
+      resolveCodexAppServerSocketPath("unix://", { CODEX_HOME: "relative-dir" }, "aix"),
+    ).toBeNull();
+    expect(
+      resolveCodexAppServerSocketPath("unix://", { CODEX_HOME: "rel-local" }, process.platform),
+    ).toContain("app-server-control");
+    expect(resolveCodexAppServerSocketPath("unix://", {}, process.platform)).toContain(
+      "app-server-control",
+    );
+  });
+
+  it("discovers and validates Codex app-server clients across Linux, Darwin, and Windows", async () => {
+    const sock = "/tmp/codex-home/app-server-control/app-server-control.sock";
+    const sockSet = new Set([sock]);
+
+    // 1. Linux `ss -H -x -p` parser:
+    const ssOut = [
+      "",
+      "u_str LISTEN 0 128 /tmp/codex-home/app-server-control/app-server-control.sock 10000 * 0 users:((\"codex\",pid=4200,fd=9))",
+      "u_str ESTAB 0 0 /tmp/codex-home/app-server-control/app-server-control.sock 10001 * 10002 users:((\"codex\",pid=4200,fd=12))",
+      "u_str ESTAB 0 0 * 10002 * 10001 users:((\"codex\",pid=5200,fd=7))",
+      "u_str ESTAB 0 0 * 20002 /tmp/codex-home/app-server-control/app-server-control.sock 20001 users:((\"codex\",pid=5200,fd=8))",
+      "u_str ESTAB 0 0 /tmp/other.sock 30001 * 30002 users:((\"other\",pid=9000,fd=3))",
+      "u_str ESTAB 0 0 /tmp/a 40001 /tmp/b 40002",
+      "malformed line",
+    ].join("\n");
+    expect(parseLinuxSsUnixPeerPids(ssOut, 4200, sockSet)).toEqual([5200]);
+
+    const ssMissingClientPid = [
+      "u_str ESTAB 0 0 /tmp/codex-home/app-server-control/app-server-control.sock 10001 * 10002 users:((\"codex\",pid=4200,fd=12))",
+      "u_str ESTAB 0 0 * 10002 * 10001",
+    ].join("\n");
+    expect(parseLinuxSsUnixPeerPids(ssMissingClientPid, 4200, sockSet)).toBeNull();
+
+    // 2. Darwin `lsof -nP -U -F pfdn` parser:
+    const lsofOut = [
+      "p4200",
+      "f12",
+      "d0x1111",
+      `n${sock}->0x2222`,
+      "p5200",
+      "f7",
+      "d0x2222",
+      "n->0x1111",
+      "p5201",
+      "f8",
+      "d0x3333",
+      `n${sock}`,
+      "pbad",
+      "x",
+    ].join("\n");
+    expect(parseDarwinLsofUnixPeerPids(lsofOut, 4200, sockSet)).toEqual([5200, 5201]);
+
+    // 3. Windows `Win32_Process` JSON parser:
+    expect(parseWin32CodexClientSnapshots("   ", 4200)).toEqual([]);
+    expect(parseWin32CodexClientSnapshots("{bad-json", 4200)).toBeNull();
+    expect(parseWin32CodexClientSnapshots("[null]", 4200)).toBeNull();
+    expect(
+      parseWin32CodexClientSnapshots(
+        JSON.stringify({ ProcessId: 0, CommandLine: "codex.exe" }),
+        4200,
+      ),
+    ).toBeNull();
+    expect(
+      parseWin32CodexClientSnapshots(
+        JSON.stringify({ ProcessId: 5200, CommandLine: 'codex "" bad' }),
+        4200,
+      ),
+    ).toBeNull();
+    expect(
+      parseWin32CodexClientSnapshots(
+        JSON.stringify([
+          {
+            ProcessId: 4200,
+            SessionId: 1,
+            ExecutablePath: "C:\\bin\\codex.exe",
+            CommandLine: '"C:\\bin\\codex.exe" app-server --listen unix://',
+          },
+          {
+            ProcessId: 4201,
+            SessionId: 1,
+            ExecutablePath: "C:\\bin\\codex.exe",
+            CommandLine:
+              '"C:\\bin\\codex.exe" app-server daemon pid-update-loop --daemon-pid 4200',
+          },
+          {
+            ProcessId: 5200,
+            SessionId: 1,
+            ExecutablePath: "C:\\bin\\codex.exe",
+            CommandLine: '"C:\\bin\\codex.exe"',
+            CreationDate: "20261207200000.000000+000",
+          },
+        ]),
+        4200,
+      ),
+    ).toEqual([
+      {
+        pid: 5200,
+        ppid: 0,
+        startToken: "20261207200000.000000+000",
+        executableName: "C:\\bin\\codex.exe",
+        argv: ["C:\\bin\\codex.exe"],
+        readsTerminal: true,
+      },
+    ]);
+    // Second app-server daemon on Windows fails closed:
+    expect(
+      parseWin32CodexClientSnapshots(
+        JSON.stringify({
+          ProcessId: 4999,
+          SessionId: 1,
+          CommandLine: "codex.exe app-server --listen unix://",
+        }),
+        4200,
+      ),
+    ).toBeNull();
+
+    // 4. Fake `/proc` directory for Linux `inspectCodexDaemonClients` (`ss` + `/proc` fallback):
+    const tmpRoot = await mkdtemp(path.join(os.tmpdir(), "snapper-codex-proc-"));
+    try {
+      const fakeProc = path.join(tmpRoot, "proc");
+      await mkdir(path.join(fakeProc, "not-a-pid"), { recursive: true });
+      const writeProc = async (
+        pid: number,
+        cmdline: string,
+        environText: string | null,
+        ttyLink?: string,
+      ): Promise<void> => {
+        const pidDir = path.join(fakeProc, String(pid));
+        await mkdir(path.join(pidDir, "fd"), { recursive: true });
+        await writeFile(path.join(pidDir, "cmdline"), cmdline, "utf8");
+        const statFields = Array.from({ length: 22 }, (_, idx) =>
+          idx === 0 ? "S" : idx === 1 ? "100" : idx === 19 ? `tok-${pid}` : "0",
+        );
+        await writeFile(
+          path.join(pidDir, "stat"),
+          `${pid} (codex) ${statFields.join(" ")}\n`,
+          "utf8",
+        );
+        if (environText !== null) {
+          await writeFile(path.join(pidDir, "environ"), environText, "utf8");
+        }
+        if (ttyLink !== undefined && process.platform !== "win32") {
+          await symlink(ttyLink, path.join(pidDir, "fd", "0"));
+        }
+      };
+
+      await writeProc(
+        4200,
+        "codex\0app-server\0--listen\0unix://\0",
+        "CODEX_HOME=/tmp/codex-home\0",
+      );
+      await writeProc(
+        4201,
+        "codex\0app-server\0daemon\0pid-update-loop\0",
+        "CODEX_HOME=/tmp/codex-home\0",
+      );
+      await writeProc(5200, "codex\0", "CODEX_HOME=/tmp/codex-home\0");
+      await writeProc(5202, "codex\0", "HOME=/home/other\0");
+      await writeProc(5203, "codex\0", null);
+      await writeProc(5204, "codex\0", "PATH=/usr/bin\0");
+      await writeProc(5205, "bash\0", "CODEX_HOME=/tmp/codex-home\0");
+
+      const daemonSnap: ParentProcessSnapshot = {
+        pid: 4200,
+        ppid: 1,
+        startToken: "tok-4200",
+        executableName: "codex",
+        argv: ["codex", "app-server", "--listen", "unix://"],
+        readsTerminal: false,
+      };
+
+      // Linux via `ss`:
+      const viaSs = await inspectCodexDaemonClients(
+        { daemon: daemonSnap, socketPath: sock, listenUrl: "unix://" },
+        {
+          platform: "linux",
+          source: { CODEX_HOME: "/tmp/codex-home" },
+          procRoot: fakeProc,
+          execRunner: async (file) => {
+            if (file === "ss") {
+              throw new Error("ENOENT");
+            }
+            return ssOut;
+          },
+        },
+      );
+      expect(viaSs?.map((s) => s.pid)).toEqual([5200]);
+
+      // Linux via `ss` when peer PID exited before `/proc/<pid>` read -> null:
+      const viaSsExited = await inspectCodexDaemonClients(
+        { daemon: daemonSnap, socketPath: sock, listenUrl: "unix://" },
+        {
+          platform: "linux",
+          source: { CODEX_HOME: "/tmp/codex-home" },
+          procRoot: fakeProc,
+          execRunner: async () =>
+            [
+              `u_str ESTAB 0 0 ${sock} 10001 * 10002 users:(("codex",pid=4200,fd=12))`,
+              "u_str ESTAB 0 0 * 10002 * 10001 users:((\"codex\",pid=9999,fd=7))",
+            ].join("\n"),
+        },
+      );
+      expect(viaSsExited).toBeNull();
+
+      // Linux via `ss` with 0 connected peers -> []:
+      const viaSsEmpty = await inspectCodexDaemonClients(
+        { daemon: daemonSnap, socketPath: sock, listenUrl: "unix://" },
+        {
+          platform: "linux",
+          source: { CODEX_HOME: "/tmp/codex-home" },
+          procRoot: fakeProc,
+          execRunner: async () => "",
+        },
+      );
+      expect(viaSsEmpty).toEqual([]);
+
+      // Linux `/proc` fallback when `ss` is unavailable:
+      const viaProcFallback = await inspectCodexDaemonClients(
+        { daemon: daemonSnap, socketPath: sock, listenUrl: "unix://" },
+        {
+          platform: "linux",
+          source: { CODEX_HOME: "/tmp/codex-home" },
+          procRoot: fakeProc,
+          execRunner: async () => {
+            throw new Error("ss missing");
+          },
+        },
+      );
+      expect(viaProcFallback?.map((s) => s.pid)).toEqual([5200]);
+
+      // `/proc` fallback refuses explicit non-default `unix:///custom.sock` and missing procRoot:
+      expect(
+        await inspectCodexDaemonClients(
+          { daemon: daemonSnap, socketPath: "/custom.sock", listenUrl: "unix:///custom.sock" },
+          {
+            platform: "linux",
+            source: { CODEX_HOME: "/tmp/codex-home" },
+            procRoot: fakeProc,
+            execRunner: async () => {
+              throw new Error("ss missing");
+            },
+          },
+        ),
+      ).toBeNull();
+      expect(
+        await inspectLinuxProcCodexClients(4200, "/tmp/codex-home", path.join(tmpRoot, "missing")),
+      ).toBeNull();
+
+      // Duplicate daemon in `/proc` fallback fails closed:
+      await writeProc(
+        4300,
+        "codex\0app-server\0--listen\0unix://\0",
+        "CODEX_HOME=/tmp/codex-home\0",
+      );
+      expect(
+        await inspectLinuxProcCodexClients(4200, "/tmp/codex-home", fakeProc),
+      ).toBeNull();
+
+      // Real symlinked socket directory on current platform hits `candidateSocketPaths` realpath branches:
+      const realHome = path.join(tmpRoot, "real-codex-home");
+      const realSockDir = path.join(realHome, "app-server-control");
+      await mkdir(realSockDir, { recursive: true });
+      const realSockFile = path.join(realSockDir, "app-server-control.sock");
+      await writeFile(realSockFile, "", "utf8");
+
+      // Darwin `inspectCodexDaemonClients`:
+      const viaDarwin = await inspectCodexDaemonClients(
+        { daemon: daemonSnap, socketPath: sock, listenUrl: "unix://" },
+        {
+          platform: "darwin",
+          execRunner: async (file, args) => {
+            if (file.includes("lsof")) {
+              return ["p4200", "f12", "d0x1111", `n${sock}->0x2222`, "p5200", "f7", "d0x2222", "n->0x1111"].join("\n");
+            }
+            const fmt = args[1];
+            if (fmt === "ppid=") return "100\n";
+            if (fmt === "tty=") return "ttys003\n";
+            if (fmt === "lstart=") return "Mon Dec 7 20:00:00 2026\n";
+            return "/usr/local/bin/codex\n";
+          },
+        },
+      );
+      expect(viaDarwin).toHaveLength(1);
+      expect(viaDarwin?.[0]?.pid).toBe(5200);
+      expect(viaDarwin?.[0]?.readsTerminal).toBe(true);
+
+      expect(
+        await inspectCodexDaemonClients(
+          { daemon: daemonSnap, socketPath: sock, listenUrl: "unix://" },
+          {
+            platform: "darwin",
+            execRunner: async () => {
+              throw new Error("lsof failed");
+            },
+          },
+        ),
+      ).toBeNull();
+
+      // Windows `inspectCodexDaemonClients` + realpath candidate resolution on win32:
+      const viaWin32 = await inspectCodexDaemonClients(
+        { daemon: daemonSnap, socketPath: realSockFile, listenUrl: "unix://" },
+        {
+          platform: "win32",
+          execRunner: async () =>
+            JSON.stringify({
+              ProcessId: 5200,
+              ParentProcessId: 100,
+              SessionId: 1,
+              ExecutablePath: "C:\\bin\\codex.exe",
+              CommandLine: '"C:\\bin\\codex.exe"',
+            }),
+        },
+      );
+      expect(viaWin32?.map((s) => s.pid)).toEqual([5200]);
+
+      expect(
+        await inspectCodexDaemonClients(
+          { daemon: daemonSnap, socketPath: sock, listenUrl: "unix://" },
+          {
+            platform: "win32",
+            execRunner: async () => {
+              throw new Error("powershell failed");
+            },
+          },
+        ),
+      ).toBeNull();
+
+      // Unsupported platform:
+      expect(
+        await inspectCodexDaemonClients(
+          { daemon: daemonSnap, socketPath: sock, listenUrl: "unix://" },
+          { platform: "aix" },
+        ),
+      ).toBeNull();
+
+      // `checkInteractiveSession` edge branches for app-server:
+      expect(
+        (
+          await checkInteractiveSession(
+            "codex",
+            async () => daemonSnap,
+            { source: {}, platform: "aix" },
+          )
+        ).reason,
+      ).toBe("subcommand");
+
+      expect(
+        (
+          await checkInteractiveSession(
+            "codex",
+            async () => ({
+              ...daemonSnap,
+              argv: ["codex", "app-server", "--listen", "unix:///tmp/c.sock"],
+            }),
+            { source: {}, platform: "aix" },
+          )
+        ).reason,
+      ).toBe("no interactive codex client");
+
+      if (process.platform === "win32") {
+        const selfWin = await inspectWin32Process(process.pid);
+        expect(selfWin?.pid).toBe(process.pid);
+      }
+
+      expect(
+        (
+          await checkInteractiveSession("codex", async () => daemonSnap, {
+            source: { CODEX_HOME: "/tmp/codex-home" },
+            platform: "linux",
+            daemonClients: async () => [
+              {
+                pid: 5200,
+                startToken: "tok",
+                executableName: "codex",
+                argv: [],
+                readsTerminal: true,
+              },
+            ],
+          })
+        ).reason,
+      ).toBe("arguments unreadable");
+
+      // Duplicate snapshots for the same TUI client PID deduplicate to 1 interactive client:
+      const deduped = await checkInteractiveSession("codex", async () => daemonSnap, {
+        source: { CODEX_HOME: "/tmp/codex-home" },
+        platform: "linux",
+        daemonClients: async () => [
+          {
+            pid: 5200,
+            startToken: "tok-5200",
+            executableName: "codex",
+            argv: ["codex"],
+            readsTerminal: true,
+          },
+          {
+            pid: 5200,
+            startToken: "tok-5200",
+            executableName: "codex",
+            argv: ["codex"],
+            readsTerminal: true,
+          },
+        ],
+      });
+      expect(deduped.interactive).toBe(true);
+      expect(deduped.parent?.pid).toBe(5200);
+    } finally {
+      await rm(tmpRoot, { recursive: true, force: true });
+    }
   });
 });
 

@@ -14,6 +14,7 @@ import {
   resolveDefaultInvocation,
 } from "../src/hook.js";
 import type { ParentProcessSnapshot } from "../src/interactive.js";
+import { setStderrWriterForTests } from "../src/logger.js";
 import { writeWakePreference } from "../src/state_dir.js";
 import {
   claimKimiWatcherStart,
@@ -705,6 +706,43 @@ describe("hookMain client handlers", () => {
     expect(dataStderr.text()).not.toContain("sentinel-state-secret");
     await expect(readFile(dataPath, "utf8")).resolves.toBe("sentinel-state-secret");
     await expect(readFile(mutexPath, "utf8")).rejects.toMatchObject({ code: "ENOENT" });
+
+    // Default stderr writer fallback when `options.stderr` is omitted:
+    const capturedStderr: string[] = [];
+    setStderrWriterForTests((line) => {
+      capturedStderr.push(line);
+    });
+    try {
+      await hookMain({
+        argv: ["--client", "kimi", "--event", "SessionStart"],
+        source: env,
+        platform: "linux",
+        stdin: JSON.stringify({ session_id: "kimi-default-stderr" }),
+        inspector: () => Promise.resolve(makeParent("kimi", ["kimi"])),
+      });
+    } finally {
+      setStderrWriterForTests(undefined);
+    }
+    expect(capturedStderr.join("")).toContain("QUIESCENT");
+
+    // `resolveDefaultInvocation` with real node directory on PATH and missing scriptPath:
+    const nodeDirInv = resolveDefaultInvocation(
+      { PATH: path.dirname(process.execPath) },
+      process.platform,
+    );
+    expect(nodeDirInv.command.length).toBeGreaterThan(0);
+    const savedArgv1 = process.argv[1];
+    try {
+      process.argv[1] = path.join(stateDir, "nonexistent-entry.js");
+      expect(
+        resolveDefaultInvocation({ PATH: path.dirname(process.execPath) }, process.platform)
+          .prefixArgs,
+      ).toEqual([process.argv[1]]);
+    } finally {
+      if (savedArgv1 !== undefined) {
+        process.argv[1] = savedArgv1;
+      }
+    }
   });
 
   it("handles Cursor stop hook follow-up consumption and loop_count guard", async () => {
@@ -784,5 +822,294 @@ describe("hookMain client handlers", () => {
       }),
     ).toBeUndefined();
     expect(failOpenOut.text()).toBe("");
+  });
+
+  it("arms Codex wake for interactive TUI behind app-server daemon and fails closed for headless/ambiguous sessions", async () => {
+    const codexEnv: NodeJS.ProcessEnv = {
+      ...env,
+      CODEX_HOME: "/tmp/isolated-codex-home",
+    };
+    const daemonSnap: ParentProcessSnapshot = {
+      pid: 4200,
+      ppid: 1,
+      startToken: "tok-daemon-4200",
+      executableName: "/usr/local/bin/codex",
+      argv: [
+        "codex",
+        "app-server",
+        "--listen",
+        "unix://",
+        "--analytics-default-enabled",
+        "-c",
+        "features.codex_hooks=true",
+      ],
+      readsTerminal: false,
+    };
+    const tuiSnap: ParentProcessSnapshot = {
+      pid: 5200,
+      ppid: 2100,
+      startToken: "tok-tui-5200",
+      executableName: "/usr/local/bin/codex",
+      argv: ["codex"],
+      readsTerminal: true,
+    };
+
+    const failClosedThread = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    const sessionStartPayload = (
+      sessionId: string,
+      sourceValue: unknown = "startup",
+    ): string =>
+      JSON.stringify({
+        session_id: sessionId,
+        transcript_path: null,
+        cwd: "/repo",
+        hook_event_name: "SessionStart",
+        model: "gpt-5.4",
+        permission_mode: "default",
+        ...(sourceValue === undefined ? {} : { source: sourceValue }),
+      });
+
+    // 1. Fail-closed BEFORE any session is armed:
+    // 1a. `codex app-server proxy` (proxenos path):
+    await hookMain({
+      argv: ["--client", "codex", "--event", "SessionStart"],
+      source: codexEnv,
+      platform: "linux",
+      stdin: sessionStartPayload(failClosedThread),
+      inspector: () => Promise.resolve(daemonSnap),
+      daemonClients: () =>
+        Promise.resolve([
+          {
+            pid: 6001,
+            ppid: 6000,
+            startToken: "tok-proxy",
+            executableName: "/usr/local/bin/codex",
+            argv: ["codex", "app-server", "proxy"],
+            readsTerminal: false,
+          },
+        ]),
+    });
+    expect((await readCodexWakeState(stateDir)).threadId).toBeNull();
+
+    // 1b. `codex exec --remote unix://` behind app-server:
+    await hookMain({
+      argv: ["--client", "codex", "--event", "SessionStart"],
+      source: codexEnv,
+      platform: "linux",
+      stdin: sessionStartPayload(failClosedThread),
+      inspector: () => Promise.resolve(daemonSnap),
+      daemonClients: () =>
+        Promise.resolve([
+          {
+            pid: 6002,
+            ppid: 6000,
+            startToken: "tok-exec-remote",
+            executableName: "/usr/local/bin/codex",
+            argv: ["codex", "exec", "--remote", "unix://", "headless task"],
+            readsTerminal: false,
+          },
+        ]),
+    });
+    expect((await readCodexWakeState(stateDir)).threadId).toBeNull();
+
+    // 1c. Direct stdio `codex app-server` (no unix:// daemon socket):
+    await hookMain({
+      argv: ["--client", "codex", "--event", "SessionStart"],
+      source: codexEnv,
+      platform: "linux",
+      stdin: sessionStartPayload(failClosedThread),
+      inspector: () =>
+        Promise.resolve({
+          ...daemonSnap,
+          argv: ["codex", "app-server"],
+        }),
+    });
+    expect((await readCodexWakeState(stateDir)).threadId).toBeNull();
+
+    // 1d. Non-TTY client behind app-server:
+    await hookMain({
+      argv: ["--client", "codex", "--event", "SessionStart"],
+      source: codexEnv,
+      platform: "linux",
+      stdin: sessionStartPayload(failClosedThread),
+      inspector: () => Promise.resolve(daemonSnap),
+      daemonClients: () =>
+        Promise.resolve([{ ...tuiSnap, readsTerminal: false }]),
+    });
+    expect((await readCodexWakeState(stateDir)).threadId).toBeNull();
+
+    // 1e. Missing connected client (`[]` and `null`), unknown binary, unknown CLI flag, ambiguous multiple clients:
+    for (const clients of [
+      [],
+      null,
+      [
+        {
+          pid: 6003,
+          startToken: "tok-py",
+          executableName: "/usr/bin/python3",
+          argv: ["python3", "client.py"],
+          readsTerminal: true,
+        },
+      ],
+      [
+        {
+          ...tuiSnap,
+          argv: ["codex", "--unknown-future-flag"],
+        },
+      ],
+      [tuiSnap, { ...tuiSnap, pid: 5201, startToken: "tok-tui-5201" }],
+      [
+        tuiSnap,
+        {
+          pid: 6004,
+          startToken: "tok-proxy-shared",
+          executableName: "/usr/local/bin/codex",
+          argv: ["codex", "app-server", "proxy"],
+          readsTerminal: false,
+        },
+      ],
+    ]) {
+      await hookMain({
+        argv: ["--client", "codex", "--event", "SessionStart"],
+        source: codexEnv,
+        platform: "linux",
+        stdin: sessionStartPayload(failClosedThread),
+        inspector: () => Promise.resolve(daemonSnap),
+        daemonClients: () => Promise.resolve(clients),
+      });
+      expect((await readCodexWakeState(stateDir)).threadId).toBeNull();
+    }
+
+    // 1f. Unknown or non-string `source` in hook stdin payload:
+    for (const badSource of ["unknown", "exec", "", 42, null]) {
+      await hookMain({
+        argv: ["--client", "codex", "--event", "SessionStart"],
+        source: codexEnv,
+        platform: "linux",
+        stdin: sessionStartPayload(failClosedThread, badSource),
+        inspector: () => Promise.resolve(daemonSnap),
+        daemonClients: () => Promise.resolve([tuiSnap]),
+      });
+      expect((await readCodexWakeState(stateDir)).threadId).toBeNull();
+    }
+
+    // 2. Positive arming: interactive TUI connected to `codex app-server --listen unix://`:
+    const tuiThread = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    let observedSocketPath = "";
+    let observedListenUrl = "";
+    await hookMain({
+      argv: ["--client", "codex", "--event", "SessionStart"],
+      source: codexEnv,
+      platform: "linux",
+      stdin: sessionStartPayload(tuiThread, "startup"),
+      inspector: () => Promise.resolve(daemonSnap),
+      daemonClients: ({ socketPath, listenUrl }) => {
+        observedSocketPath = socketPath;
+        observedListenUrl = listenUrl;
+        return Promise.resolve([tuiSnap]);
+      },
+    });
+
+    expect(observedListenUrl).toBe("unix://");
+    expect(observedSocketPath).toBe(
+      "/tmp/isolated-codex-home/app-server-control/app-server-control.sock",
+    );
+    const armedState = await readCodexWakeState(stateDir);
+    expect(armedState.threadId).toBe(tuiThread);
+    expect(armedState.codexPid).toBe(tuiSnap.pid);
+    expect(armedState.codexStartToken).toBe(tuiSnap.startToken);
+
+    // Reservation succeeds while the TUI PID is alive, and fails closed if only the daemon PID remains alive:
+    await recordCodexActionableEvent(stateDir);
+    const deadTuiRes = await tryReserveCodexWake({
+      stateDir,
+      isPidAlive: (pid) => pid === daemonSnap.pid,
+    });
+    expect(deadTuiRes.reserved).toBe(false);
+
+    const liveTuiRes = await tryReserveCodexWake({
+      stateDir,
+      isPidAlive: (pid) => pid === tuiSnap.pid,
+    });
+    expect(liveTuiRes.reserved).toBe(true);
+    expect(liveTuiRes.threadId).toBe(tuiThread);
+
+    // Subagent `UserPromptSubmit` (`agent_id` / `agent_type`) and unhandled events must not hijack or clear reservation:
+    await hookMain({
+      argv: ["--client", "codex", "--event", "UserPromptSubmit"],
+      source: codexEnv,
+      platform: "linux",
+      stdin: JSON.stringify({
+        session_id: "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+        turn_id: "turn-sub",
+        agent_id: "subagent-1",
+        agent_type: "worker",
+        hook_event_name: "UserPromptSubmit",
+        prompt: "subtask",
+      }),
+      inspector: () => Promise.resolve(daemonSnap),
+      daemonClients: () => Promise.resolve([tuiSnap]),
+    });
+    await hookMain({
+      argv: ["--client", "codex", "--event", "PreToolUse"],
+      source: codexEnv,
+      platform: "linux",
+      stdin: JSON.stringify({ session_id: tuiThread }),
+      inspector: () => Promise.resolve(daemonSnap),
+      daemonClients: () => Promise.resolve([tuiSnap]),
+    });
+    expect((await readCodexWakeState(stateDir)).reservationId).toBe(liveTuiRes.reservationId);
+
+    // Root `UserPromptSubmit` consumes reservation even if `codex queue --thread <tuiThread>` is still connected:
+    await hookMain({
+      argv: ["--client", "codex", "--event", "UserPromptSubmit"],
+      source: codexEnv,
+      platform: "linux",
+      stdin: JSON.stringify({
+        session_id: tuiThread,
+        turn_id: "turn-wake",
+        hook_event_name: "UserPromptSubmit",
+        prompt: SNAPPER_WAKE_PROMPT,
+      }),
+      inspector: () => Promise.resolve(daemonSnap),
+      daemonClients: () =>
+        Promise.resolve([
+          tuiSnap,
+          {
+            pid: 6050,
+            startToken: "tok-queue",
+            executableName: "/usr/local/bin/codex",
+            argv: [
+              "codex",
+              "queue",
+              "--thread",
+              tuiThread,
+              "--resume",
+              "--message",
+              SNAPPER_WAKE_PROMPT,
+            ],
+            readsTerminal: false,
+          },
+        ]),
+    });
+    const afterWakeSubmit = await readCodexWakeState(stateDir);
+    expect(afterWakeSubmit.reservationId).toBeNull();
+    expect(afterWakeSubmit.deliveredSeq).toBe(afterWakeSubmit.latestSeq);
+
+    // `Stop` hook behind app-server preserves interactive thread binding:
+    await hookMain({
+      argv: ["--client", "codex", "--event", "Stop"],
+      source: codexEnv,
+      platform: "linux",
+      stdin: JSON.stringify({
+        session_id: tuiThread,
+        turn_id: "turn-wake",
+        hook_event_name: "Stop",
+        stop_hook_active: false,
+      }),
+      inspector: () => Promise.resolve(daemonSnap),
+      daemonClients: () => Promise.resolve([tuiSnap]),
+    });
+    expect((await readCodexWakeState(stateDir)).threadId).toBe(tuiThread);
   });
 });
