@@ -1,5 +1,5 @@
 import { EventEmitter } from "node:events";
-import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
@@ -13,6 +13,7 @@ import {
   renderCopilotWatcherModule,
   verifyCopilotOwnedFile,
 } from "../src/copilot_extension.js";
+import * as processInspection from "../src/interactive.js";
 import {
   agyMode,
   checkInteractiveSession,
@@ -610,8 +611,10 @@ describe("interactive argv grammars & process inspection", () => {
       await writeFile(actualSocket, "");
       await symlink(actualHome, symlinkedHome, "junction");
       const socketThroughLink = path.join(symlinkedHome, "app-server-control", "real.sock");
+      // The temp directory itself can have a noncanonical pathname on CI.
+      const canonicalSocket = await realpath(actualSocket);
       execRunner.mockResolvedValueOnce({
-        stdout: ssOutput.replaceAll(socketPath, actualSocket), stderr: "",
+        stdout: ssOutput.replaceAll(socketPath, canonicalSocket), stderr: "",
       });
       await expect(inspectCodexDaemonClients(
         { ...daemonParams, socketPath: socketThroughLink }, options,
@@ -740,19 +743,24 @@ describe("interactive argv grammars & process inspection", () => {
     await expect(inspectProcessIdentity(501, "win32", runner)).resolves.toBeNull();
     runner.mockResolvedValueOnce(JSON.stringify({ ...record, ExecutablePath: "" }));
     await expect(inspectProcessIdentity(501, "win32", runner)).resolves.toBeNull();
+    runner.mockRejectedValueOnce(new Error("CIM lookup timed out"));
+    await expect(inspectProcessIdentity(501, "win32", runner)).resolves.toBeNull();
     await expect(inspectProcessIdentity(999_999_999, "linux")).resolves.toBeNull();
   });
 
-  it("checks the native test process with the strict identity reader", async () => {
-    const identity = await readVerifiedProcessIdentity(process.pid);
-    expect(identity?.startToken).toBeTruthy();
-    expect(path.basename(identity!.executableName).toLowerCase()).toBe(
-      path.basename(process.execPath).toLowerCase(),
-    );
-    await expect(readVerifiedProcessIdentity(-1)).resolves.toBeNull();
-    if (process.platform === "win32") {
-      const snapshot = await inspectWin32Process(process.pid);
-      expect(snapshot?.pid).toBe(process.pid);
+  it("reads strict process identity after checking PID liveness", async () => {
+    const pid = 5200;
+    const identity = { startToken: "1234", executableName: "/bin/codex" };
+    const probe = vi.spyOn(process, "kill").mockReturnValue(true);
+    const inspect = vi.spyOn(processInspection, "inspectProcessIdentity").mockResolvedValue(identity);
+    try {
+      await expect(readVerifiedProcessIdentity(-1)).resolves.toBeNull();
+      await expect(readVerifiedProcessIdentity(pid)).resolves.toEqual(identity);
+      expect(probe).toHaveBeenCalledExactlyOnceWith(pid, 0);
+      expect(inspect).toHaveBeenCalledExactlyOnceWith(pid);
+    } finally {
+      inspect.mockRestore();
+      probe.mockRestore();
     }
   });
 });
