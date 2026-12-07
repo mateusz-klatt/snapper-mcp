@@ -17,6 +17,7 @@ import { parseCliFlags } from "./env.js";
 import {
   checkInteractiveSession,
   inspectParentProcess,
+  type DaemonClientInspector,
   type ParentProcessInspector,
 } from "./interactive.js";
 import { writeStderr } from "./logger.js";
@@ -33,6 +34,7 @@ import {
   clearKimiSession,
   consumeCursorFollowup,
   isAntigravityHelperLive,
+  readCodexWakeState,
   recordAntigravityTurnEvent,
   recordCodexSession,
   recordKimiSessionStart,
@@ -42,6 +44,13 @@ import {
 const MAX_HOOK_STDIN_BYTES = 256 * 1024;
 const UUID_REGEX =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const CODEX_SESSION_START_SOURCES: ReadonlySet<string> = new Set([
+  "startup",
+  "resume",
+  "clear",
+  "compact",
+  "fork",
+]);
 
 export interface HookInvocationSpec {
   readonly command: string;
@@ -56,6 +65,7 @@ export interface HookOptions {
   readonly source?: NodeJS.ProcessEnv;
   readonly platform?: NodeJS.Platform;
   readonly inspector?: ParentProcessInspector;
+  readonly daemonClients?: DaemonClientInspector;
   readonly isPidAlive?: (pid: number) => boolean;
   readonly invocation?: HookInvocationSpec;
 }
@@ -527,29 +537,57 @@ async function handleCodexHook(params: {
   readonly event: string;
   readonly payload: Record<string, unknown>;
   readonly stateDir: string;
+  readonly source: NodeJS.ProcessEnv;
+  readonly platform: NodeJS.Platform;
   readonly inspector: ParentProcessInspector;
+  readonly daemonClients?: DaemonClientInspector;
 }): Promise<void> {
+  if (
+    params.event !== "SessionStart" &&
+    params.event !== "UserPromptSubmit" &&
+    params.event !== "Stop"
+  ) {
+    return;
+  }
+  if (
+    (params.payload["agent_id"] !== undefined && params.payload["agent_id"] !== null) ||
+    (params.payload["agent_type"] !== undefined && params.payload["agent_type"] !== null)
+  ) {
+    return;
+  }
+  const rawSource = params.payload["source"];
+  if (
+    rawSource !== undefined &&
+    (typeof rawSource !== "string" || !CODEX_SESSION_START_SOURCES.has(rawSource))
+  ) {
+    return;
+  }
   const sessionId = extractSessionId(params.payload);
   if (sessionId === null || !UUID_REGEX.test(sessionId)) {
     return;
   }
-  const check = await checkInteractiveSession("codex", params.inspector);
+  const canonicalId = sessionId.toLowerCase();
+  const current = await readCodexWakeState(params.stateDir);
+  const armedThreadId = current.threadId === canonicalId ? canonicalId : undefined;
+  const check = await checkInteractiveSession("codex", params.inspector, {
+    source: params.source,
+    platform: params.platform,
+    daemonClients: params.daemonClients,
+    armedThreadId,
+  });
   if (!check.interactive || check.parent === null) {
     return;
   }
-  if (
-    params.event === "SessionStart" ||
-    params.event === "UserPromptSubmit" ||
-    params.event === "Stop"
-  ) {
-    await recordCodexSession({
-      stateDir: params.stateDir,
-      codexPid: check.parent.pid,
-      codexStartToken: check.parent.startToken,
-      threadId: sessionId.toLowerCase(),
-      consumeReservation: params.event === "UserPromptSubmit",
-    });
-  }
+  await recordCodexSession({
+    stateDir: params.stateDir,
+    codexPid: check.parent.pid,
+    codexStartToken: check.parent.startToken,
+    codexExecutable: params.platform === "darwin"
+      ? path.posix.basename(check.parent.executableName)
+      : check.parent.executableName,
+    threadId: canonicalId,
+    consumeReservation: params.event === "UserPromptSubmit",
+  });
 }
 
 export async function hookMain(options: HookOptions = {}): Promise<void> {
@@ -615,7 +653,10 @@ export async function hookMain(options: HookOptions = {}): Promise<void> {
           event: parsed.event,
           payload,
           stateDir,
+          source,
+          platform,
           inspector,
+          daemonClients: options.daemonClients,
         });
         break;
       case "claude":

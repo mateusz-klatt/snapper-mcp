@@ -21,6 +21,7 @@ import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 
 import type { ClientName } from "./clients.js";
+import { inspectProcessIdentity, type ProcessIdentity } from "./interactive.js";
 
 export type WakePreference = "default" | "on" | "off";
 
@@ -69,6 +70,19 @@ export function defaultIsPidAlive(pid: number): boolean {
       return true;
     }
     return false;
+  }
+}
+
+export type ProcessIdentityReader = (pid: number) => Promise<ProcessIdentity | null>;
+
+export async function readVerifiedProcessIdentity(pid: number): Promise<ProcessIdentity | null> {
+  if (!Number.isInteger(pid) || pid <= 0) return null;
+  try {
+    // EPERM means alive for lock ownership, but cannot verify a wake target.
+    process.kill(pid, 0);
+    return await inspectProcessIdentity(pid);
+  } catch {
+    return null;
   }
 }
 
@@ -458,7 +472,8 @@ export async function mutateLockedJsonFile<T, R>(params: {
   readonly stateDir: string;
   readonly name: string;
   readonly initial: () => T;
-  readonly mutate: (current: T) => { readonly next: T; readonly result: R };
+  readonly mutate: (current: T) =>
+    { readonly next: T; readonly result: R } | Promise<{ readonly next: T; readonly result: R }>;
   readonly isPidAlive?: (pid: number) => boolean;
   readonly platform?: NodeJS.Platform;
   readonly nowMs?: () => number;
@@ -513,7 +528,7 @@ export async function mutateLockedJsonFile<T, R>(params: {
         throw new StateDataRecoveryRequiredError(dataPath, "malformed payload");
       }
     }
-    const { next, result } = params.mutate(current);
+    const { next, result } = await params.mutate(current);
     await writeFileAtomic(dataPath, `${JSON.stringify(next, null, 2)}\n`, {
       mode: 0o600,
       platform,

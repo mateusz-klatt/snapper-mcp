@@ -13,6 +13,8 @@ import {
   defaultIsPidAlive,
   mutateLockedJsonFile,
   readRuntimeJsonFile,
+  readVerifiedProcessIdentity,
+  type ProcessIdentityReader,
 } from "./state_dir.js";
 
 /* --------------------------------------------------------------------
@@ -82,6 +84,7 @@ export async function consumeCursorFollowup(
 export interface CodexWakeState {
   readonly codexPid: number | null;
   readonly codexStartToken: string | null;
+  readonly codexExecutable: string | null;
   readonly threadId: string | null;
   readonly latestSeq: number;
   readonly deliveredSeq: number;
@@ -93,6 +96,7 @@ function initialCodexState(): CodexWakeState {
   return {
     codexPid: null,
     codexStartToken: null,
+    codexExecutable: null,
     threadId: null,
     latestSeq: 0,
     deliveredSeq: 0,
@@ -105,6 +109,7 @@ export async function recordCodexSession(params: {
   readonly stateDir: string;
   readonly codexPid: number;
   readonly codexStartToken: string;
+  readonly codexExecutable: string;
   readonly threadId: string;
   readonly consumeReservation: boolean;
 }): Promise<void> {
@@ -116,12 +121,14 @@ export async function recordCodexSession(params: {
       const changedSession =
         current.threadId !== params.threadId ||
         current.codexPid !== params.codexPid ||
-        current.codexStartToken !== params.codexStartToken;
+        current.codexStartToken !== params.codexStartToken ||
+        current.codexExecutable !== params.codexExecutable;
       const clearRes = params.consumeReservation || changedSession;
       return {
         next: {
           codexPid: params.codexPid,
           codexStartToken: params.codexStartToken,
+          codexExecutable: params.codexExecutable,
           threadId: params.threadId,
           latestSeq: current.latestSeq,
           deliveredSeq: clearRes ? current.latestSeq : current.deliveredSeq,
@@ -153,12 +160,26 @@ export async function readCodexWakeState(stateDir: string): Promise<CodexWakeSta
   return readRuntimeJsonFile(stateDir, "codex-wake", initialCodexState);
 }
 
+export async function verifyCodexWakeProcess(
+  current: CodexWakeState,
+  readIdentity: ProcessIdentityReader = readVerifiedProcessIdentity,
+): Promise<boolean> {
+  if (
+    current.codexPid === null ||
+    !current.codexStartToken ||
+    !current.codexExecutable
+  ) return false;
+  const identity = await readIdentity(current.codexPid);
+  return identity?.startToken === current.codexStartToken &&
+    identity.executableName === current.codexExecutable;
+}
+
 export async function tryReserveCodexWake(params: {
   readonly stateDir: string;
   readonly isPidAlive?: (pid: number) => boolean;
+  readonly readProcessIdentity?: ProcessIdentityReader;
   readonly nowMs?: number;
 }): Promise<{ readonly reserved: boolean; readonly threadId: string; readonly reservationId: string }> {
-  const isPidAlive = params.isPidAlive ?? defaultIsPidAlive;
   const nowMs = params.nowMs ?? Date.now();
   return mutateLockedJsonFile<
     CodexWakeState,
@@ -167,14 +188,13 @@ export async function tryReserveCodexWake(params: {
     stateDir: params.stateDir,
     name: "codex-wake",
     initial: initialCodexState,
-    isPidAlive,
-    mutate: (current) => {
+    isPidAlive: params.isPidAlive,
+    mutate: async (current) => {
       if (
         current.threadId === null ||
-        current.codexPid === null ||
-        !isPidAlive(current.codexPid) ||
         current.reservationId !== null ||
-        current.latestSeq <= current.deliveredSeq
+        current.latestSeq <= current.deliveredSeq ||
+        !(await verifyCodexWakeProcess(current, params.readProcessIdentity))
       ) {
         return {
           next: current,

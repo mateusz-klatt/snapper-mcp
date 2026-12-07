@@ -27,6 +27,7 @@ import { extractProxyWakeArgs } from "../src/main.js";
 import {
   acquireSessionLock,
   defaultIsPidAlive,
+  readVerifiedProcessIdentity,
   sha256Hex,
   StateLockContentionError,
   StateRecoveryRequiredError,
@@ -338,6 +339,7 @@ describe("Cursor and Codex wake workers", () => {
       stateDir,
       codexPid: 9000,
       codexStartToken: "tok-9000",
+      codexExecutable: "codex",
       threadId,
       consumeReservation: false,
     });
@@ -352,7 +354,7 @@ describe("Cursor and Codex wake workers", () => {
       stateDir,
       logger,
       wsClientFactory: factory,
-      isPidAlive: () => true,
+      readProcessIdentity: async () => ({ startToken: "tok-9000", executableName: "codex" }),
       settleMs: 10,
       pollMs: 15,
       idleProbe: () => {
@@ -373,7 +375,74 @@ describe("Cursor and Codex wake workers", () => {
       { message: "Codex wake message queued and settled" },
     );
     expect(queuedMessages[0]).toEqual({ threadId, msg: SNAPPER_WAKE_PROMPT });
+    emit(makeReviewRequest({
+      sequence_id: 2,
+      public_id: "0192f000-0000-7000-8000-eeeeeeeeee02",
+    }));
     await worker.close();
+    expect(queuedMessages).toHaveLength(1);
+    expect((await readCodexWakeState(stateDir)).latestSeq).toBe(2);
+  });
+
+  it.each(["reused PID", "changed executable", "EPERM"])("skips the queue when Codex identity changes after reserve (%s)", async (change) => {
+    const pid = 9300;
+    const identity = { startToken: "tok-9300", executableName: "/bin/codex" };
+    await recordCodexSession({
+      stateDir,
+      codexPid: pid,
+      codexStartToken: identity.startToken,
+      codexExecutable: identity.executableName,
+      threadId: "11111111-1111-4111-8111-111111111111",
+      consumeReservation: false,
+    });
+    const { factory, emit } = createFakeWsFactory();
+    let probed = false;
+    const queueSender = vi.fn(async () => true);
+    const readProcessIdentity = vi.fn(async (targetPid: number) => {
+      if (!probed) return identity;
+      if (change === "EPERM") return readVerifiedProcessIdentity(targetPid);
+      return change === "reused PID"
+        ? { ...identity, startToken: "tok-reused" }
+        : { ...identity, executableName: "/other/codex" };
+    });
+    const kill = process.kill.bind(process);
+    const killSpy = vi.spyOn(process, "kill").mockImplementation((targetPid, signal) => {
+      if (targetPid === pid && signal === 0) {
+        throw Object.assign(new Error("operation not permitted"), { code: "EPERM" });
+      }
+      return kill(targetPid, signal);
+    });
+    const worker = await startCodexWakeWorker({
+      env: bridgeEnv,
+      stateDir,
+      logger: createLogger("test-codex-identity", { SNAPPER_MCP_LOG_LEVEL: "error" }),
+      wsClientFactory: factory,
+      settleMs: 10,
+      readProcessIdentity,
+      idleProbe: async () => {
+        probed = true;
+        return true;
+      },
+      queueSender,
+    });
+    try {
+      emit(makeReviewRequest());
+      await waitFor(async () =>
+        readProcessIdentity.mock.calls.length >= 2 &&
+        (await readCodexWakeState(stateDir)).reservationId === null,
+      { message: "Codex identity rechecked and reservation released" });
+      expect(readProcessIdentity).toHaveBeenNthCalledWith(1, pid);
+      expect(readProcessIdentity).toHaveBeenNthCalledWith(2, pid);
+      if (change === "EPERM") {
+        expect(killSpy).toHaveBeenCalledWith(pid, 0);
+        expect(defaultIsPidAlive(pid)).toBe(true);
+      }
+      expect(queueSender).not.toHaveBeenCalled();
+      expect((await readCodexWakeState(stateDir)).deliveredSeq).toBe(0);
+    } finally {
+      await worker.close();
+      killSpy.mockRestore();
+    }
   });
 
   it("revalidates Codex reservation after idleProbe and aborts in-flight probes on close()", async () => {
@@ -383,6 +452,7 @@ describe("Cursor and Codex wake workers", () => {
       stateDir,
       codexPid: 9100,
       codexStartToken: "tok-9100",
+      codexExecutable: "codex",
       threadId: threadA,
       consumeReservation: false,
     });
@@ -404,7 +474,7 @@ describe("Cursor and Codex wake workers", () => {
       stateDir,
       logger,
       wsClientFactory: factory,
-      isPidAlive: () => true,
+      readProcessIdentity: async () => ({ startToken: "tok-9100", executableName: "codex" }),
       settleMs: 10,
       pollMs: 15,
       idleProbe: async (tid, signal) => {
@@ -455,6 +525,7 @@ describe("Cursor and Codex wake workers", () => {
         stateDir,
         codexPid: 9100,
         codexStartToken: "tok-9100",
+        codexExecutable: "codex",
         threadId: threadB,
         consumeReservation: false,
       });
@@ -478,6 +549,7 @@ describe("Cursor and Codex wake workers", () => {
         stateDir,
         codexPid: 9100,
         codexStartToken: "tok-9100",
+        codexExecutable: "codex",
         threadId: threadB,
         consumeReservation: true,
       });
@@ -657,6 +729,7 @@ describe("Cursor and Codex wake workers", () => {
       stateDir,
       codexPid: 9200,
       codexStartToken: "tok-9200",
+      codexExecutable: "codex",
       threadId,
       consumeReservation: false,
     });
@@ -672,7 +745,7 @@ describe("Cursor and Codex wake workers", () => {
       stateDir,
       logger,
       wsClientFactory: qWs.factory,
-      isPidAlive: () => true,
+      readProcessIdentity: async () => ({ startToken: "tok-9200", executableName: "codex" }),
       idleProbe: async () => true,
       codexCommand: resistantScript,
       killGraceMs: 60,
@@ -713,7 +786,7 @@ describe("Cursor and Codex wake workers", () => {
       stateDir,
       logger,
       wsClientFactory: pWs.factory,
-      isPidAlive: () => true,
+      readProcessIdentity: async () => ({ startToken: "tok-9200", executableName: "codex" }),
       codexCommand: resistantScript,
       killGraceMs: 60,
       settleMs: 10,

@@ -35,6 +35,7 @@ import {
   defaultIsPidAlive,
   isWakeEnabled,
   readWakePreference,
+  type ProcessIdentityReader,
 } from "./state_dir.js";
 import { TokenStore } from "./token_store.js";
 import type { AiReviewRequestFrame, ServerFrame } from "./types.js";
@@ -49,6 +50,7 @@ import {
   setAntigravityReservation,
   settleCodexReservation,
   tryReserveCodexWake,
+  verifyCodexWakeProcess,
 } from "./wake_state.js";
 import {
   createWsClient,
@@ -656,6 +658,7 @@ export interface CodexWakeWorkerOptions {
   readonly codexCommand?: string;
   readonly killGraceMs?: number;
   readonly isPidAlive?: (pid: number) => boolean;
+  readonly readProcessIdentity?: ProcessIdentityReader;
   readonly settleMs?: number;
   readonly pollMs?: number;
 }
@@ -664,18 +667,22 @@ async function revalidateCodexReservation(params: {
   readonly stateDir: string;
   readonly reservationId: string;
   readonly threadId: string;
-  readonly isPidAlive: (pid: number) => boolean;
+  readonly readProcessIdentity?: ProcessIdentityReader;
 }): Promise<{ readonly valid: boolean; readonly shouldRetry: boolean }> {
   const pref = await readWakePreference(params.stateDir, "codex");
   if (pref === "off") {
     return { valid: false, shouldRetry: false };
   }
   const current = await readCodexWakeState(params.stateDir);
-  const valid =
+  let valid =
     current.reservationId === params.reservationId &&
     current.threadId === params.threadId &&
-    current.codexPid !== null &&
-    params.isPidAlive(current.codexPid);
+    await verifyCodexWakeProcess(current, params.readProcessIdentity);
+  if (valid) {
+    // The hook can rebind the thread while process identity is being read.
+    const latest = await readCodexWakeState(params.stateDir);
+    valid = latest.reservationId === params.reservationId;
+  }
   return {
     valid,
     shouldRetry: !valid && current.latestSeq > current.deliveredSeq,
@@ -710,7 +717,6 @@ export async function startCodexWakeWorker(
         killGraceMs,
         registry: activeChildren,
       }));
-  const isPidAlive = options.isPidAlive ?? defaultIsPidAlive;
   const settleMs = options.settleMs ?? 1_000;
   const pollMs = options.pollMs ?? 5_000;
 
@@ -737,7 +743,8 @@ export async function startCodexWakeWorker(
 
       const reservation = await tryReserveCodexWake({
         stateDir: options.stateDir,
-        isPidAlive,
+        isPidAlive: options.isPidAlive,
+        readProcessIdentity: options.readProcessIdentity,
       });
       if (!reservation.reserved) return;
 
@@ -755,9 +762,9 @@ export async function startCodexWakeWorker(
         stateDir: options.stateDir,
         reservationId: reservation.reservationId,
         threadId: reservation.threadId,
-        isPidAlive,
+        readProcessIdentity: options.readProcessIdentity,
       });
-      if (!recheck.valid) {
+      if (!recheck.valid || closed) {
         await settleCodexReservation({
           stateDir: options.stateDir,
           reservationId: reservation.reservationId,
