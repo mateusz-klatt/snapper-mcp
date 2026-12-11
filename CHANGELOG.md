@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Refresh dependencies, including `ws` 8.23.2.
+
 ## [0.17.0] - 2026-12-07
 
 ### Added
