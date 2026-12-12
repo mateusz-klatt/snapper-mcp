@@ -90,6 +90,7 @@ export interface SignalData extends FrameEnvelope {
   readonly exchange: "paper" | "kraken" | "kraken_futures" | "walutomat";
   readonly side: "buy" | "sell";
   readonly strength: number;
+  readonly max_close_base_qty?: string | null;
   readonly reason: string;
   readonly price: number | null;
   readonly strategy_name: string | null;
