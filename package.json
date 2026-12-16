@@ -74,10 +74,6 @@
     "typescript": "^6.0",
     "vitest": "^5.1"
   },
-  "overrides": {
-    "esbuild": "^0.28.1",
-    "minimatch": "11.0.4"
-  },
   "simple-git-hooks": {
     "pre-commit": "gitleaks protect --staged -v --config=.gitleaks.toml"
   },
