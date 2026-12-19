@@ -56,9 +56,9 @@
     "dev": "tsup --watch"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.32.2",
+    "@modelcontextprotocol/sdk": "^1.32.3",
     "smol-toml": "^1.9.1",
-    "ws": "^8.23.2"
+    "ws": "^8.23.3"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
