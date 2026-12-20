@@ -74,6 +74,7 @@ export interface OrderEventData extends FrameEnvelope {
   readonly instrument: string;
   readonly event: "submitted" | "accepted" | "rejected" | "cancelled" | "expired" | "replaced" | "unknown";
   readonly reason: string | null;
+  readonly cumulative_filled_quantity?: number | null;
   readonly wallet_public_id: string;
   readonly operator_public_id: string | null;
   readonly user_public_id: string | null;
