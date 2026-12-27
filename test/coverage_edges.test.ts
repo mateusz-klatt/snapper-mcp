@@ -1714,7 +1714,7 @@ describe.skipIf(!CAN_LISTEN_ON_LOOPBACK)("main proxy wake workers & watch/worker
     filter.dispose();
     expect(seen).toEqual(["ai_review", "ai_review"]);
 
-    // Real TCP loopback dial (connect + error) and validation failures:
+    // Loopback address validation and a real TCP connection:
     await expect(validateLoopbackLanguageServer("")).rejects.toThrow(/missing/);
     await expect(validateLoopbackLanguageServer("[::1")).rejects.toThrow(/IPv6/);
     await expect(validateLoopbackLanguageServer("127.0.0.1")).rejects.toThrow(/invalid/);
@@ -1731,9 +1731,21 @@ describe.skipIf(!CAN_LISTEN_ON_LOOPBACK)("main proxy wake workers & watch/worker
       `127.0.0.1:${tcpPort}`,
     );
     await new Promise<void>((r) => tcpSrv.close(() => r()));
-    await expect(validateLoopbackLanguageServer(`127.0.0.1:${tcpPort}`)).rejects.toThrow(
-      /unreachable/,
-    );
+
+    // Another listener may already own the released port. Fail the socket after handlers attach.
+    const dial = vi.spyOn(net, "createConnection").mockImplementationOnce(() => {
+      const socket = new net.Socket();
+      queueMicrotask(() => socket.emit("error", new Error("ECONNREFUSED")));
+      return socket;
+    });
+    try {
+      await expect(validateLoopbackLanguageServer(`127.0.0.1:${tcpPort}`)).rejects.toThrow(
+        /unreachable/,
+      );
+      expect(dial).toHaveBeenCalledOnce();
+    } finally {
+      dial.mockRestore();
+    }
 
     // probeCodexThreadIdleViaProxy timeout and malformed WS payload:
     const sleeper = path.join(dir, "sleep-codex.mjs");
