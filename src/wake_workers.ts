@@ -73,9 +73,16 @@ const DEFAULT_CHILD_KILL_GRACE_MS = 250;
 const DEFAULT_WAKE_FAILURE_LOG_INTERVAL_MS = 60_000;
 const MAX_SUBPROCESS_STDOUT_BYTES = 64 * 1024;
 const MAX_SUBPROCESS_STDERR_BYTES = 4 * 1024;
-const MAX_DIAGNOSTIC_CHARS = 160;
 const CANONICAL_UUID_REGEX =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const SAFE_ERROR_CODE_REGEX = /^[A-Z][A-Z0-9_]{0,31}$/;
+const KNOWN_CODEX_THREAD_STATUSES = new Set([
+  "idle",
+  "active",
+  "notLoaded",
+  "systemError",
+  "unknown",
+]);
 export const AGY_HELPER_ENV = "SNAPPER_AGY_HELPER";
 
 const SAFE_ERROR_HINTS: ReadonlyArray<readonly [RegExp, string]> = [
@@ -87,17 +94,29 @@ const SAFE_ERROR_HINTS: ReadonlyArray<readonly [RegExp, string]> = [
   [/timed out|\btimeout\b/i, "timeout"],
 ];
 
-function sanitizeDiagnostic(raw: string): string {
-  const collapsed = raw.replaceAll(/\s+/g, " ").trim();
-  const clean = [...collapsed]
-    .filter((ch) => {
-      const code = ch.charCodeAt(0);
-      return code >= 0x20 && code !== 0x7f;
-    })
-    .join("");
-  return clean.length > MAX_DIAGNOSTIC_CHARS
-    ? `${clean.slice(0, MAX_DIAGNOSTIC_CHARS)}...`
-    : clean;
+function extractSafeErrorCode(err: unknown): string | null {
+  if (err === null || typeof err !== "object" || !("code" in err)) {
+    return null;
+  }
+  const code = (err as { readonly code?: unknown }).code;
+  return typeof code === "string" && SAFE_ERROR_CODE_REGEX.test(code) ? code : null;
+}
+
+function formatSafeErrorLabel(prefix: string, err: unknown): string {
+  const code = extractSafeErrorCode(err);
+  if (code !== null) {
+    return `${prefix} (${code})`;
+  }
+  return prefix;
+}
+
+function formatSafeStepError(err: unknown): string {
+  const name =
+    err instanceof Error && /^[A-Za-z][A-Za-z0-9_]{0,47}$/.test(err.name)
+      ? err.name
+      : "unknown_error";
+  const code = extractSafeErrorCode(err);
+  return code !== null ? `${name} (${code})` : name;
 }
 
 function classifySafeErrorHint(raw: string): string | null {
@@ -383,6 +402,7 @@ function registerManagedChild(
           child.kill("SIGKILL");
           child.stdin?.destroy();
           child.stdout?.destroy();
+          child.stderr?.destroy();
         }
       }, killGraceMs);
       killTimer.unref();
@@ -504,9 +524,11 @@ function parseCodexProxyFrame(
       return { action: "done", idle: true, reason: "idle" };
     }
     const label =
-      typeof statusType === "string" && statusType.trim().length > 0
-        ? sanitizeDiagnostic(statusType)
-        : "missing";
+      typeof statusType === "string" && KNOWN_CODEX_THREAD_STATUSES.has(statusType)
+        ? statusType
+        : statusType === undefined
+          ? "missing"
+          : "unexpected";
     return {
       action: "done",
       idle: false,
@@ -569,10 +591,10 @@ async function probeCodexThreadIdleInternal(params: {
       timer.unref();
 
       child.on("error", (err) => {
-        finish(false, `proxy spawn failed: ${sanitizeDiagnostic(err.message)}`);
+        finish(false, formatSafeErrorLabel("proxy spawn failed", err));
       });
       ws.on("error", (err) => {
-        finish(false, `proxy websocket error: ${sanitizeDiagnostic(err.message)}`);
+        finish(false, formatSafeErrorLabel("proxy websocket error", err));
       });
       ws.once("close", () => {
         finish(false, "proxy websocket closed before idle reply");
@@ -608,9 +630,8 @@ async function probeCodexThreadIdleInternal(params: {
           } else if (parsed.action === "done") {
             finish(parsed.idle, parsed.reason);
           }
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
-          finish(false, `proxy reply parse error: ${sanitizeDiagnostic(msg)}`);
+        } catch {
+          finish(false, "proxy reply parse error");
         }
       });
     });
@@ -675,7 +696,7 @@ async function queueCodexWakeMessageInternal(params: {
   const spawnState: { reason: string | null } = { reason: null };
   const readSpawnError = (): string | null => spawnState.reason;
   child.on("error", (err) => {
-    spawnState.reason = sanitizeDiagnostic(err.message);
+    spawnState.reason = formatSafeErrorLabel("queue spawn failed", err);
   });
   const managed = registerManagedChild(child, params.registry);
 
@@ -732,7 +753,7 @@ async function queueCodexWakeMessageInternal(params: {
   }
   const spawnErrorReason = readSpawnError();
   if (spawnErrorReason !== null) {
-    params.onFailure?.(`queue spawn failed: ${spawnErrorReason}`);
+    params.onFailure?.(spawnErrorReason);
     return false;
   }
   if (totalBytes > MAX_SUBPROCESS_STDOUT_BYTES) {
@@ -793,21 +814,25 @@ export interface CodexWakeWorkerOptions {
 async function diagnoseUnreservedCodexWake(
   stateDir: string,
   readProcessIdentity?: ProcessIdentityReader,
-): Promise<string | null> {
+): Promise<{ readonly reason: string; readonly detail?: string } | null> {
   const current = await readCodexWakeState(stateDir);
   if (current.latestSeq <= current.deliveredSeq) {
     return null;
   }
   if (current.threadId === null) {
-    return "no bound codex thread";
+    return { reason: "no bound codex thread" };
   }
   if (current.reservationId !== null) {
-    return "existing wake reservation still active";
+    const detail =
+      typeof current.reservedAtMs === "number" && Number.isFinite(current.reservedAtMs)
+        ? `age=${Math.max(0, Math.round((Date.now() - current.reservedAtMs) / 1000))}s`
+        : undefined;
+    return { reason: "existing wake reservation still active", detail };
   }
   if (!(await verifyCodexWakeProcess(current, readProcessIdentity))) {
-    return "codex process identity verification failed";
+    return { reason: "codex process identity verification failed" };
   }
-  return "reservation unavailable";
+  return { reason: "reservation unavailable" };
 }
 
 async function revalidateCodexReservation(params: {
@@ -850,7 +875,11 @@ export async function startCodexWakeWorker(
   let lastDeferredReason: string | null = null;
   let lastDeferredLogAtMs = 0;
 
-  const logDeferred = (reason: string, level: "info" | "warn" = "warn"): void => {
+  const logDeferred = (
+    reason: string,
+    level: "info" | "warn" = "warn",
+    detail?: string,
+  ): void => {
     const nowMs = Date.now();
     if (
       reason === lastDeferredReason &&
@@ -860,7 +889,8 @@ export async function startCodexWakeWorker(
     }
     lastDeferredReason = reason;
     lastDeferredLogAtMs = nowMs;
-    const message = `codex wake not delivered: ${reason}`;
+    const suffix = detail !== undefined ? ` (${detail})` : "";
+    const message = `codex wake not delivered: ${reason}${suffix}`;
     if (level === "info") {
       options.logger.info(message);
     } else {
@@ -917,6 +947,8 @@ export async function startCodexWakeWorker(
   };
 
   const executeStep = async (): Promise<void> => {
+    let activeReservationId: string | null = null;
+    let submissionAttempted = false;
     try {
       const pref = await readWakePreference(options.stateDir, "codex");
       if (pref === "off") {
@@ -933,16 +965,17 @@ export async function startCodexWakeWorker(
         readProcessIdentity: options.readProcessIdentity,
       });
       if (!reservation.reserved) {
-        const reason = await diagnoseUnreservedCodexWake(
+        const diag = await diagnoseUnreservedCodexWake(
           options.stateDir,
           options.readProcessIdentity,
         );
-        if (reason !== null) {
-          logDeferred(reason);
+        if (diag !== null) {
+          logDeferred(diag.reason, "warn", diag.detail);
           scheduleStep(pollMs);
         }
         return;
       }
+      activeReservationId = reservation.reservationId;
 
       probeState.reason = null;
       const idle = await idleProbe(reservation.threadId, abortController.signal);
@@ -952,6 +985,7 @@ export async function startCodexWakeWorker(
           reservationId: reservation.reservationId,
           submitted: false,
         });
+        activeReservationId = null;
         return;
       }
 
@@ -967,6 +1001,7 @@ export async function startCodexWakeWorker(
           reservationId: reservation.reservationId,
           submitted: false,
         });
+        activeReservationId = null;
         if (!closed) {
           logDeferred("reservation invalidated after idle probe");
           if (recheck.shouldRetry) {
@@ -982,6 +1017,7 @@ export async function startCodexWakeWorker(
           reservationId: reservation.reservationId,
           submitted: false,
         });
+        activeReservationId = null;
         const reason = readReason(probeState, "idle probe returned false");
         logDeferred(reason, reason === "thread status is active" ? "info" : "warn");
         scheduleStep(pollMs);
@@ -989,6 +1025,7 @@ export async function startCodexWakeWorker(
       }
 
       queueState.reason = null;
+      submissionAttempted = true;
       const queued = await queueSender(
         reservation.threadId,
         SNAPPER_WAKE_PROMPT,
@@ -999,6 +1036,7 @@ export async function startCodexWakeWorker(
         reservationId: reservation.reservationId,
         submitted: queued,
       });
+      activeReservationId = null;
       if (closed) return;
       if (!queued) {
         logDeferred(readReason(queueState, "queue sender returned false"));
@@ -1015,8 +1053,24 @@ export async function startCodexWakeWorker(
         scheduleStep(settleMs);
       }
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      options.logger.warn(`codex wake step failed: ${msg}`);
+      const label = formatSafeStepError(err);
+      if (activeReservationId !== null && !submissionAttempted) {
+        await settleCodexReservation({
+          stateDir: options.stateDir,
+          reservationId: activeReservationId,
+          submitted: false,
+        }).catch(() => undefined);
+        logDeferred(`step error: ${label}`);
+        if (!closed) {
+          scheduleStep(pollMs);
+        }
+        return;
+      }
+      if (submissionAttempted) {
+        logDeferred(`submission outcome ambiguous: ${label}`);
+        return;
+      }
+      logDeferred(`step error: ${label}`);
       if (!closed) {
         scheduleStep(pollMs);
       }

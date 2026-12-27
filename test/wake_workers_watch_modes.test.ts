@@ -43,6 +43,7 @@ import {
   recordCodexActionableEvent,
   recordCodexSession,
   setAntigravityReservation,
+  tryReserveCodexWake,
 } from "../src/wake_state.js";
 import {
   AGY_HELPER_ENV,
@@ -504,7 +505,8 @@ describe("Cursor and Codex wake workers", () => {
     }
 
     if (CAN_LISTEN_ON_LOOPBACK) {
-      let mode: "init_err" | "read_err" | "mismatch" | "active" = "init_err";
+      let mode: "init_err" | "read_err" | "mismatch" | "active" | "malformed" | "unknown_status" =
+        "init_err";
       const httpServer = http.createServer();
       const wss = new WebSocketServer({ server: httpServer });
       wss.on("connection", (ws) => {
@@ -516,7 +518,9 @@ describe("Cursor and Codex wake workers", () => {
                 ? raw.toString("utf8")
                 : Buffer.from(raw as ArrayBuffer).toString("utf8");
           const msg = JSON.parse(text) as { readonly id?: number };
-          if (msg.id === 1 && mode === "init_err") {
+          if (mode === "malformed") {
+            ws.send("SYNTHPROBE-not-json");
+          } else if (msg.id === 1 && mode === "init_err") {
             ws.send(JSON.stringify({ id: 1, error: { code: -32001, message: "auth secret-init" } }));
           } else if (msg.id === 1) {
             ws.send(JSON.stringify({ id: 1, result: { serverInfo: { name: "mock" } } }));
@@ -529,6 +533,13 @@ describe("Cursor and Codex wake workers", () => {
               JSON.stringify({
                 id: 2,
                 result: { thread: { id: "wrong-thread", status: { type: "idle" } } },
+              }),
+            );
+          } else if (msg.id === 2 && mode === "unknown_status") {
+            ws.send(
+              JSON.stringify({
+                id: 2,
+                result: { thread: { id: threadId, status: { type: "SYNTHSTATUS" } } },
               }),
             );
           } else if (msg.id === 2) {
@@ -558,14 +569,22 @@ describe("Cursor and Codex wake workers", () => {
       );
       await chmod(proxyScript, 0o755);
 
-      const expected: ReadonlyArray<readonly ["init_err" | "read_err" | "mismatch" | "active", string]> = [
-        ["init_err", "proxy initialize rpc error code=-32001 (auth_error)"],
-        ["read_err", "proxy thread/read rpc error code=-32002 (quota_or_rate_limit)"],
-        ["mismatch", "thread/read returned mismatched thread id"],
-        ["active", "thread status is active"],
+      const expected: ReadonlyArray<
+        readonly [
+          "init_err" | "read_err" | "mismatch" | "active" | "malformed" | "unknown_status",
+          string,
+          string,
+        ]
+      > = [
+        ["init_err", "proxy initialize rpc error code=-32001 (auth_error)", "01"],
+        ["read_err", "proxy thread/read rpc error code=-32002 (quota_or_rate_limit)", "02"],
+        ["mismatch", "thread/read returned mismatched thread id", "03"],
+        ["active", "thread status is active", "04"],
+        ["malformed", "proxy reply parse error", "05"],
+        ["unknown_status", "thread status is unexpected", "06"],
       ];
       try {
-        for (const [nextMode, needle] of expected) {
+        for (const [nextMode, needle, suffix] of expected) {
           mode = nextMode;
           const proxyLogs: string[] = [];
           setStderrWriterForTests((line) => proxyLogs.push(line));
@@ -585,15 +604,18 @@ describe("Cursor and Codex wake workers", () => {
             pWs.emit(
               makeReviewRequest({
                 sequence_id: 3,
-                public_id: `0192f000-0000-7000-8000-eeeeeeeeee${nextMode === "active" ? "04" : nextMode === "mismatch" ? "03" : nextMode === "read_err" ? "02" : "01"}`,
+                public_id: `0192f000-0000-7000-8000-eeeeeeeeee${suffix}`,
               }),
             );
             await waitFor(
               () => proxyLogs.join("").includes(needle),
               { message: `logged ${needle}` },
             );
-            expect(proxyLogs.join("")).not.toContain("secret-init");
-            expect(proxyLogs.join("")).not.toContain("secret-read");
+            const text = proxyLogs.join("");
+            expect(text).not.toContain("secret-init");
+            expect(text).not.toContain("secret-read");
+            expect(text).not.toContain("SYNTHPROBE");
+            expect(text).not.toContain("SYNTHSTATUS");
           } finally {
             await pWorker.close();
           }
@@ -601,6 +623,210 @@ describe("Cursor and Codex wake workers", () => {
       } finally {
         wss.close();
         await new Promise<void>((resolve) => httpServer.close(() => resolve()));
+      }
+    }
+  });
+
+  it("releases matching reservation on pre-submit throw, preserves new reservations, and avoids blind replay on ambiguous submit", async () => {
+    const threadId = "44444444-4444-4444-8444-555555555555";
+    await recordCodexSession({
+      stateDir,
+      codexPid: 9555,
+      codexStartToken: "tok-9555",
+      codexExecutable: "codex",
+      threadId,
+      consumeReservation: true,
+    });
+
+    const logs1: string[] = [];
+    setStderrWriterForTests((line) => logs1.push(line));
+    let probes = 0;
+    let queues = 0;
+    const ws1 = createFakeWsFactory();
+    const w1 = await startCodexWakeWorker({
+      env: bridgeEnv,
+      stateDir,
+      logger: createLogger("test-codex-throw-recover", { SNAPPER_MCP_LOG_LEVEL: "info" }),
+      wsClientFactory: ws1.factory,
+      readProcessIdentity: async () => ({ startToken: "tok-9555", executableName: "codex" }),
+      settleMs: 10,
+      pollMs: 20,
+      failureLogIntervalMs: 5_000,
+      idleProbe: async () => {
+        probes += 1;
+        if (probes === 1) throw new Error("SYNTH_PRE_SUBMIT_SECRET");
+        return true;
+      },
+      queueSender: async () => {
+        queues += 1;
+        return true;
+      },
+    });
+    try {
+      ws1.emit(
+        makeReviewRequest({
+          sequence_id: 1,
+          public_id: "0192f000-0000-7000-8000-aaaaaaaaaa11",
+        }),
+      );
+      await waitFor(
+        async () =>
+          queues === 1 &&
+          (await readCodexWakeState(stateDir)).deliveredSeq === 1 &&
+          logs1.join("").includes("codex wake recovered after: step error: Error"),
+        { message: "recovered after pre-submit throw without another signal" },
+      );
+      expect(probes).toBe(2);
+      expect(queues).toBe(1);
+      expect(logs1.join("")).toContain("step error: Error");
+      expect(logs1.join("")).toContain("codex wake recovered after: step error: Error");
+      expect(logs1.join("")).not.toContain("SYNTH_PRE_SUBMIT_SECRET");
+    } finally {
+      await w1.close();
+    }
+
+    const logs2: string[] = [];
+    setStderrWriterForTests((line) => logs2.push(line));
+    await recordCodexSession({
+      stateDir,
+      codexPid: 9555,
+      codexStartToken: "tok-9555",
+      codexExecutable: "codex",
+      threadId,
+      consumeReservation: true,
+    });
+    let submitCalls = 0;
+    const ws2 = createFakeWsFactory();
+    const w2 = await startCodexWakeWorker({
+      env: bridgeEnv,
+      stateDir,
+      logger: createLogger("test-codex-ambiguous", { SNAPPER_MCP_LOG_LEVEL: "info" }),
+      wsClientFactory: ws2.factory,
+      readProcessIdentity: async () => ({ startToken: "tok-9555", executableName: "codex" }),
+      settleMs: 10,
+      pollMs: 20,
+      failureLogIntervalMs: 5_000,
+      idleProbe: async () => true,
+      queueSender: async () => {
+        submitCalls += 1;
+        throw new Error("SYNTH_SUBMIT_SECRET");
+      },
+    });
+    try {
+      ws2.emit(
+        makeReviewRequest({
+          sequence_id: 2,
+          public_id: "0192f000-0000-7000-8000-aaaaaaaaaa22",
+        }),
+      );
+      await waitFor(
+        () => logs2.join("").includes("submission outcome ambiguous: Error"),
+        { message: "logged ambiguous submission outcome" },
+      );
+      await new Promise((r) => setTimeout(r, 120));
+      expect(submitCalls).toBe(1);
+      expect((await readCodexWakeState(stateDir)).reservationId).not.toBeNull();
+      expect((await readCodexWakeState(stateDir)).deliveredSeq).toBe(1);
+      expect(logs2.join("")).not.toContain("SYNTH_SUBMIT_SECRET");
+    } finally {
+      await w2.close();
+    }
+
+    const logs3: string[] = [];
+    setStderrWriterForTests((line) => logs3.push(line));
+    const newThread = "44444444-4444-4444-8444-666666666666";
+    let replacementResId: string | null = null;
+    await recordCodexSession({
+      stateDir,
+      codexPid: 9555,
+      codexStartToken: "tok-9555",
+      codexExecutable: "codex",
+      threadId,
+      consumeReservation: true,
+    });
+    const ws3 = createFakeWsFactory();
+    const w3 = await startCodexWakeWorker({
+      env: bridgeEnv,
+      stateDir,
+      logger: createLogger("test-codex-preserve-new", { SNAPPER_MCP_LOG_LEVEL: "info" }),
+      wsClientFactory: ws3.factory,
+      readProcessIdentity: async () => ({ startToken: "tok-9555", executableName: "codex" }),
+      settleMs: 10,
+      pollMs: 50,
+      failureLogIntervalMs: 5_000,
+      idleProbe: async () => {
+        await recordCodexSession({
+          stateDir,
+          codexPid: 9555,
+          codexStartToken: "tok-9555",
+          codexExecutable: "codex",
+          threadId: newThread,
+          consumeReservation: true,
+        });
+        await recordCodexActionableEvent(stateDir);
+        const reserved = await tryReserveCodexWake({
+          stateDir,
+          readProcessIdentity: async () => ({ startToken: "tok-9555", executableName: "codex" }),
+        });
+        replacementResId = reserved.reservationId;
+        throw new Error("stale probe failed");
+      },
+      queueSender: async () => true,
+    });
+    try {
+      ws3.emit(
+        makeReviewRequest({
+          sequence_id: 3,
+          public_id: "0192f000-0000-7000-8000-aaaaaaaaaa33",
+        }),
+      );
+      await waitFor(
+        () => logs3.join("").includes("step error: Error"),
+        { message: "logged stale probe throw" },
+      );
+      expect(replacementResId).not.toBeNull();
+      expect((await readCodexWakeState(stateDir)).reservationId).toBe(replacementResId);
+    } finally {
+      await w3.close();
+    }
+  });
+
+  it("bounds queueCodexWakeMessage timeout when a grandchild keeps stderr open", async () => {
+    const threadId = "44444444-4444-4444-8444-777777777777";
+    const grandchildPidFile = path.join(stateDir, "grandchild.pid");
+    const holderScript = path.join(stateDir, "mock-codex-stderr-holder.mjs");
+    await writeFile(
+      holderScript,
+      [
+        "#!/usr/bin/env node",
+        `import { spawn } from "node:child_process";`,
+        `import { writeFileSync } from "node:fs";`,
+        `const holder = spawn(process.execPath, ["-e", "setTimeout(() => {}, 20000)"], {`,
+        `  detached: true,`,
+        `  stdio: ["ignore", "ignore", "inherit"],`,
+        `});`,
+        `holder.unref();`,
+        `writeFileSync(${JSON.stringify(grandchildPidFile)}, String(holder.pid ?? 0), "utf8");`,
+        `setTimeout(() => {}, 20000);`,
+      ].join("\n"),
+      { mode: 0o755 },
+    );
+    await chmod(holderScript, 0o755);
+
+    const startedAt = Date.now();
+    try {
+      expect(await queueCodexWakeMessage(threadId, "hello", holderScript, 800)).toBe(false);
+      expect(Date.now() - startedAt).toBeLessThan(4_000);
+      const pidText = (await readFile(grandchildPidFile, "utf8")).trim();
+      expect(Number.parseInt(pidText, 10)).toBeGreaterThan(0);
+    } finally {
+      try {
+        const pid = Number.parseInt((await readFile(grandchildPidFile, "utf8")).trim(), 10);
+        if (pid > 0 && defaultIsPidAlive(pid)) {
+          process.kill(pid, "SIGKILL");
+        }
+      } catch {
+        // Grandchild may not have started before timeout.
       }
     }
   });
