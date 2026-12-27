@@ -728,6 +728,16 @@ describe("Cursor and Codex wake workers", () => {
       expect((await readCodexWakeState(stateDir)).reservationId).not.toBeNull();
       expect((await readCodexWakeState(stateDir)).deliveredSeq).toBe(1);
       expect(logs2.join("")).not.toContain("SYNTH_SUBMIT_SECRET");
+      ws2.emit(
+        makeReviewRequest({
+          sequence_id: 22,
+          public_id: "0192f000-0000-7000-8000-aaaaaaaaaa23",
+        }),
+      );
+      await waitFor(
+        () => logs2.join("").includes("existing wake reservation still active (age="),
+        { message: "logged active reservation age" },
+      );
     } finally {
       await w2.close();
     }
@@ -828,6 +838,168 @@ describe("Cursor and Codex wake workers", () => {
       } catch {
         // Grandchild may not have started before timeout.
       }
+    }
+  });
+
+  it("logs signal termination, unexpected confirmation, unrecognized rpc message, and wake-off preference", async () => {
+    const threadId = "44444444-4444-4444-8444-888888888888";
+    const signalScript = path.join(stateDir, "mock-codex-sigkill.mjs");
+    await writeFile(
+      signalScript,
+      ["#!/usr/bin/env node", `process.kill(process.pid, "SIGKILL");`].join("\n"),
+      { mode: 0o755 },
+    );
+    await chmod(signalScript, 0o755);
+
+    const badOutScript = path.join(stateDir, "mock-codex-badout.mjs");
+    await writeFile(
+      badOutScript,
+      ["#!/usr/bin/env node", `process.stdout.write("unexpected reply\\n");`].join("\n"),
+      { mode: 0o755 },
+    );
+    await chmod(badOutScript, 0o755);
+
+    await recordCodexSession({
+      stateDir,
+      codexPid: 9888,
+      codexStartToken: "tok-9888",
+      codexExecutable: "codex",
+      threadId,
+      consumeReservation: true,
+    });
+
+    const cases: ReadonlyArray<readonly [string, string, string]> = [
+      [signalScript, "queue terminated by signal SIGKILL", "81"],
+      [badOutScript, "queue returned unexpected confirmation", "82"],
+    ];
+    for (const [script, expectedLog, suffix] of cases) {
+      const logs: string[] = [];
+      setStderrWriterForTests((line) => logs.push(line));
+      const ws = createFakeWsFactory();
+      const worker = await startCodexWakeWorker({
+        env: bridgeEnv,
+        stateDir,
+        logger: createLogger("test-codex-edge", { SNAPPER_MCP_LOG_LEVEL: "info" }),
+        wsClientFactory: ws.factory,
+        readProcessIdentity: async () => ({ startToken: "tok-9888", executableName: "codex" }),
+        idleProbe: async () => true,
+        codexCommand: script,
+        settleMs: 10,
+        pollMs: 40,
+        failureLogIntervalMs: 5_000,
+      });
+      try {
+        ws.emit(
+          makeReviewRequest({
+            sequence_id: Number(suffix),
+            public_id: `0192f000-0000-7000-8000-aaaaaaaaaa${suffix}`,
+          }),
+        );
+        await waitFor(
+          () => logs.join("").includes(expectedLog),
+          { message: `logged ${expectedLog}` },
+        );
+      } finally {
+        await worker.close();
+      }
+    }
+
+    if (CAN_LISTEN_ON_LOOPBACK) {
+      const httpServer = http.createServer();
+      const wss = new WebSocketServer({ server: httpServer });
+      wss.on("connection", (sock) => {
+        sock.on("message", (raw) => {
+          const text =
+            typeof raw === "string"
+              ? raw
+              : Buffer.isBuffer(raw)
+                ? raw.toString("utf8")
+                : Buffer.from(raw as ArrayBuffer).toString("utf8");
+          const msg = JSON.parse(text) as { readonly id?: number };
+          if (msg.id === 1) {
+            sock.send(
+              JSON.stringify({ id: 1, error: { code: -32099, message: "OPAQUE_ERR_XYZ" } }),
+            );
+          }
+        });
+      });
+      await new Promise<void>((resolve) => httpServer.listen(0, "127.0.0.1", resolve));
+      const port = (httpServer.address() as net.AddressInfo).port;
+      const proxyScript = path.join(stateDir, "mock-codex-opaque-rpc.mjs");
+      await writeFile(
+        proxyScript,
+        [
+          "#!/usr/bin/env node",
+          `import net from "node:net";`,
+          `const sock = net.createConnection({ host: "127.0.0.1", port: ${port} });`,
+          `process.stdin.pipe(sock);`,
+          `sock.pipe(process.stdout);`,
+          `sock.on("close", () => process.exit(0));`,
+        ].join("\n"),
+        { mode: 0o755 },
+      );
+      await chmod(proxyScript, 0o755);
+
+      const rpcLogs: string[] = [];
+      setStderrWriterForTests((line) => rpcLogs.push(line));
+      const rWs = createFakeWsFactory();
+      const rWorker = await startCodexWakeWorker({
+        env: bridgeEnv,
+        stateDir,
+        logger: createLogger("test-codex-opaque", { SNAPPER_MCP_LOG_LEVEL: "info" }),
+        wsClientFactory: rWs.factory,
+        readProcessIdentity: async () => ({ startToken: "tok-9888", executableName: "codex" }),
+        codexCommand: proxyScript,
+        settleMs: 10,
+        pollMs: 50,
+        failureLogIntervalMs: 5_000,
+      });
+      try {
+        rWs.emit(
+          makeReviewRequest({
+            sequence_id: 83,
+            public_id: "0192f000-0000-7000-8000-aaaaaaaaaa83",
+          }),
+        );
+        await waitFor(
+          () => rpcLogs.join("").includes("proxy initialize rpc error code=-32099"),
+          { message: "logged opaque rpc error code" },
+        );
+        expect(rpcLogs.join("")).not.toContain("OPAQUE_ERR_XYZ");
+      } finally {
+        await rWorker.close();
+        wss.close();
+        await new Promise<void>((resolve) => httpServer.close(() => resolve()));
+      }
+    }
+
+    await writeWakePreference(stateDir, "codex", "off", "linux");
+    const offLogs: string[] = [];
+    setStderrWriterForTests((line) => offLogs.push(line));
+    const oWs = createFakeWsFactory();
+    const oWorker = await startCodexWakeWorker({
+      env: bridgeEnv,
+      stateDir,
+      logger: createLogger("test-codex-off", { SNAPPER_MCP_LOG_LEVEL: "info" }),
+      wsClientFactory: oWs.factory,
+      readProcessIdentity: async () => ({ startToken: "tok-9888", executableName: "codex" }),
+      settleMs: 10,
+      pollMs: 50,
+      failureLogIntervalMs: 5_000,
+    });
+    try {
+      oWs.emit(
+        makeReviewRequest({
+          sequence_id: 84,
+          public_id: "0192f000-0000-7000-8000-aaaaaaaaaa84",
+        }),
+      );
+      await waitFor(
+        () => offLogs.join("").includes("wake preference is off"),
+        { message: "logged wake preference off" },
+      );
+    } finally {
+      await oWorker.close();
     }
   });
 
