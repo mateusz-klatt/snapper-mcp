@@ -70,10 +70,58 @@ const DEFAULT_WAKE_TOPICS: readonly string[] = [
 const AUTH_ME_TIMEOUT_MS = 10_000;
 const AI_REVIEW_FANOUT_AFTER_MS = 30_000;
 const DEFAULT_CHILD_KILL_GRACE_MS = 250;
+const DEFAULT_WAKE_FAILURE_LOG_INTERVAL_MS = 60_000;
 const MAX_SUBPROCESS_STDOUT_BYTES = 64 * 1024;
+const MAX_SUBPROCESS_STDERR_BYTES = 4 * 1024;
+const MAX_DIAGNOSTIC_CHARS = 160;
 const CANONICAL_UUID_REGEX =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 export const AGY_HELPER_ENV = "SNAPPER_AGY_HELPER";
+
+const SAFE_ERROR_HINTS: ReadonlyArray<readonly [RegExp, string]> = [
+  [/rate[_ -]?limit|usage[_ -]?limit|quota/i, "quota_or_rate_limit"],
+  [/unauthoriz|forbidden|\b401\b|\b403\b|login|auth/i, "auth_error"],
+  [/not found|unknown thread|no such thread/i, "thread_not_found"],
+  [/\bbusy\b|in progress/i, "thread_busy"],
+  [/\blocked\b|lock contention/i, "state_locked"],
+  [/timed out|\btimeout\b/i, "timeout"],
+];
+
+function sanitizeDiagnostic(raw: string): string {
+  const collapsed = raw.replaceAll(/\s+/g, " ").trim();
+  const clean = [...collapsed]
+    .filter((ch) => {
+      const code = ch.charCodeAt(0);
+      return code >= 0x20 && code !== 0x7f;
+    })
+    .join("");
+  return clean.length > MAX_DIAGNOSTIC_CHARS
+    ? `${clean.slice(0, MAX_DIAGNOSTIC_CHARS)}...`
+    : clean;
+}
+
+function classifySafeErrorHint(raw: string): string | null {
+  for (const [pattern, label] of SAFE_ERROR_HINTS) {
+    if (pattern.test(raw)) {
+      return label;
+    }
+  }
+  return null;
+}
+
+function formatRpcErrorReason(method: string, error: unknown): string {
+  const errObj =
+    error !== null && typeof error === "object"
+      ? (error as { readonly code?: unknown; readonly message?: unknown })
+      : null;
+  const codePart = typeof errObj?.code === "number" ? ` code=${errObj.code}` : "";
+  const hint =
+    typeof errObj?.message === "string"
+      ? classifySafeErrorHint(errObj.message)
+      : null;
+  const hintPart = hint !== null ? ` (${hint})` : "";
+  return `proxy ${method} rpc error${codePart}${hintPart}`;
+}
 
 export interface WakeWorkerHandle {
   readonly close: () => Promise<void>;
@@ -268,6 +316,7 @@ export type CodexQueueSender = (
   message: string,
   signal?: AbortSignal,
 ) => Promise<boolean>;
+type CodexReasonReporter = (reason: string) => void;
 
 export function resolveSubprocessTarget(
   rawCommand: string,
@@ -404,7 +453,7 @@ function parseCodexProxyFrame(
   threadId: string,
 ):
   | { readonly action: "send_thread_read" }
-  | { readonly action: "done"; readonly idle: boolean }
+  | { readonly action: "done"; readonly idle: boolean; readonly reason: string }
   | { readonly action: "ignore" } {
   const text =
     typeof raw === "string"
@@ -417,8 +466,22 @@ function parseCodexProxyFrame(
     readonly result?: unknown;
     readonly error?: unknown;
   };
-  if (msg.id === 1 && msg.result !== undefined && msg.error === undefined) {
+  if (msg.id === 1 && msg.error !== undefined) {
+    return {
+      action: "done",
+      idle: false,
+      reason: formatRpcErrorReason("initialize", msg.error),
+    };
+  }
+  if (msg.id === 1 && msg.result !== undefined) {
     return { action: "send_thread_read" };
+  }
+  if (msg.id === 2 && msg.error !== undefined) {
+    return {
+      action: "done",
+      idle: false,
+      reason: formatRpcErrorReason("thread/read", msg.error),
+    };
   }
   if (msg.id === 2) {
     const thread = (
@@ -429,9 +492,25 @@ function parseCodexProxyFrame(
         };
       } | undefined
     )?.thread;
+    if (thread?.id !== threadId) {
+      return {
+        action: "done",
+        idle: false,
+        reason: "thread/read returned mismatched thread id",
+      };
+    }
+    const statusType = thread.status?.type;
+    if (statusType === "idle") {
+      return { action: "done", idle: true, reason: "idle" };
+    }
+    const label =
+      typeof statusType === "string" && statusType.trim().length > 0
+        ? sanitizeDiagnostic(statusType)
+        : "missing";
     return {
       action: "done",
-      idle: thread?.id === threadId && thread?.status?.type === "idle",
+      idle: false,
+      reason: `thread status is ${label}`,
     };
   }
   return { action: "ignore" };
@@ -444,8 +523,10 @@ async function probeCodexThreadIdleInternal(params: {
   readonly signal?: AbortSignal;
   readonly killGraceMs: number;
   readonly registry?: Set<ManagedChild>;
+  readonly onReason?: CodexReasonReporter;
 }): Promise<boolean> {
   if (params.signal?.aborted) {
+    params.onReason?.("probe aborted");
     return false;
   }
   const resolved = resolveSubprocessTarget(params.codexCommand ?? "codex", [
@@ -453,6 +534,7 @@ async function probeCodexThreadIdleInternal(params: {
     "proxy",
   ]);
   if (resolved === null) {
+    params.onReason?.("codex executable not found");
     return false;
   }
 
@@ -472,29 +554,32 @@ async function probeCodexThreadIdleInternal(params: {
   try {
     return await new Promise<boolean>((resolve) => {
       let settled = false;
-      const finish = (idle: boolean): void => {
+      const finish = (idle: boolean, reason?: string): void => {
         if (settled) return;
         settled = true;
+        if (!idle && reason !== undefined) {
+          params.onReason?.(reason);
+        }
         resolve(idle);
       };
 
       timer = setTimeout(() => {
-        finish(false);
+        finish(false, `proxy probe timed out after ${params.timeoutMs}ms`);
       }, params.timeoutMs);
       timer.unref();
 
-      child.on("error", () => {
-        finish(false);
+      child.on("error", (err) => {
+        finish(false, `proxy spawn failed: ${sanitizeDiagnostic(err.message)}`);
       });
-      ws.on("error", () => {
-        finish(false);
+      ws.on("error", (err) => {
+        finish(false, `proxy websocket error: ${sanitizeDiagnostic(err.message)}`);
       });
       ws.once("close", () => {
-        finish(false);
+        finish(false, "proxy websocket closed before idle reply");
       });
 
       onAbort = () => {
-        finish(false);
+        finish(false, "probe aborted");
       };
       params.signal?.addEventListener("abort", onAbort, { once: true });
 
@@ -521,10 +606,11 @@ async function probeCodexThreadIdleInternal(params: {
               }),
             );
           } else if (parsed.action === "done") {
-            finish(parsed.idle);
+            finish(parsed.idle, parsed.reason);
           }
-        } catch {
-          finish(false);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          finish(false, `proxy reply parse error: ${sanitizeDiagnostic(msg)}`);
         }
       });
     });
@@ -563,8 +649,10 @@ async function queueCodexWakeMessageInternal(params: {
   readonly signal?: AbortSignal;
   readonly killGraceMs: number;
   readonly registry?: Set<ManagedChild>;
+  readonly onFailure?: CodexReasonReporter;
 }): Promise<boolean> {
   if (params.signal?.aborted) {
+    params.onFailure?.("queue aborted");
     return false;
   }
   const resolved = resolveSubprocessTarget(params.codexCommand ?? "codex", [
@@ -576,14 +664,19 @@ async function queueCodexWakeMessageInternal(params: {
     params.message,
   ]);
   if (resolved === null) {
+    params.onFailure?.("codex executable not found");
     return false;
   }
 
   const child = spawn(resolved.file, resolved.args, {
-    stdio: ["ignore", "pipe", "ignore"],
+    stdio: ["ignore", "pipe", "pipe"],
     windowsHide: true,
   });
-  child.on("error", () => undefined);
+  const spawnState: { reason: string | null } = { reason: null };
+  const readSpawnError = (): string | null => spawnState.reason;
+  child.on("error", (err) => {
+    spawnState.reason = sanitizeDiagnostic(err.message);
+  });
   const managed = registerManagedChild(child, params.registry);
 
   const chunks: Buffer[] = [];
@@ -595,6 +688,17 @@ async function queueCodexWakeMessageInternal(params: {
     }
   });
   child.stdout.on("error", () => undefined);
+
+  const stderrChunks: Buffer[] = [];
+  let stderrBytes = 0;
+  child.stderr.on("data", (chunk: Buffer) => {
+    if (stderrBytes >= MAX_SUBPROCESS_STDERR_BYTES) return;
+    const remaining = MAX_SUBPROCESS_STDERR_BYTES - stderrBytes;
+    const slice = chunk.length > remaining ? chunk.subarray(0, remaining) : chunk;
+    stderrChunks.push(slice);
+    stderrBytes += slice.length;
+  });
+  child.stderr.on("error", () => undefined);
 
   let cancelled = false;
   const requestCancel = (): void => {
@@ -616,19 +720,41 @@ async function queueCodexWakeMessageInternal(params: {
     params.signal?.removeEventListener("abort", requestCancel);
   }
 
-  if (
-    cancelled ||
-    totalBytes > MAX_SUBPROCESS_STDOUT_BYTES ||
-    child.exitCode !== 0 ||
-    child.signalCode !== null
-  ) {
+  const stderrHint =
+    stderrBytes > 0
+      ? classifySafeErrorHint(Buffer.concat(stderrChunks).toString("utf8"))
+      : null;
+  const hintPart = stderrHint !== null ? ` (${stderrHint})` : "";
+
+  if (cancelled) {
+    params.onFailure?.(`queue cancelled or timed out after ${params.timeoutMs}ms`);
+    return false;
+  }
+  const spawnErrorReason = readSpawnError();
+  if (spawnErrorReason !== null) {
+    params.onFailure?.(`queue spawn failed: ${spawnErrorReason}`);
+    return false;
+  }
+  if (totalBytes > MAX_SUBPROCESS_STDOUT_BYTES) {
+    params.onFailure?.("queue stdout exceeded size limit");
+    return false;
+  }
+  if (child.signalCode !== null) {
+    params.onFailure?.(`queue terminated by signal ${child.signalCode}${hintPart}`);
+    return false;
+  }
+  if (child.exitCode !== 0) {
+    params.onFailure?.(`queue exited with code ${child.exitCode}${hintPart}`);
     return false;
   }
   const trimmed = Buffer.concat(chunks).toString("utf8").trim();
-  return (
+  const ok =
     trimmed.startsWith("Queued message ") &&
-    trimmed.includes(` for thread ${params.threadId}.`)
-  );
+    trimmed.includes(` for thread ${params.threadId}.`);
+  if (!ok) {
+    params.onFailure?.(`queue returned unexpected confirmation${hintPart}`);
+  }
+  return ok;
 }
 
 export async function queueCodexWakeMessage(
@@ -661,6 +787,27 @@ export interface CodexWakeWorkerOptions {
   readonly readProcessIdentity?: ProcessIdentityReader;
   readonly settleMs?: number;
   readonly pollMs?: number;
+  readonly failureLogIntervalMs?: number;
+}
+
+async function diagnoseUnreservedCodexWake(
+  stateDir: string,
+  readProcessIdentity?: ProcessIdentityReader,
+): Promise<string | null> {
+  const current = await readCodexWakeState(stateDir);
+  if (current.latestSeq <= current.deliveredSeq) {
+    return null;
+  }
+  if (current.threadId === null) {
+    return "no bound codex thread";
+  }
+  if (current.reservationId !== null) {
+    return "existing wake reservation still active";
+  }
+  if (!(await verifyCodexWakeProcess(current, readProcessIdentity))) {
+    return "codex process identity verification failed";
+  }
+  return "reservation unavailable";
 }
 
 async function revalidateCodexReservation(params: {
@@ -694,6 +841,33 @@ export async function startCodexWakeWorker(
 ): Promise<WakeWorkerHandle> {
   const activeChildren = new Set<ManagedChild>();
   const killGraceMs = options.killGraceMs ?? DEFAULT_CHILD_KILL_GRACE_MS;
+  const failureLogIntervalMs =
+    options.failureLogIntervalMs ?? DEFAULT_WAKE_FAILURE_LOG_INTERVAL_MS;
+  const probeState: { reason: string | null } = { reason: null };
+  const queueState: { reason: string | null } = { reason: null };
+  const readReason = (state: { readonly reason: string | null }, fallback: string): string =>
+    state.reason ?? fallback;
+  let lastDeferredReason: string | null = null;
+  let lastDeferredLogAtMs = 0;
+
+  const logDeferred = (reason: string, level: "info" | "warn" = "warn"): void => {
+    const nowMs = Date.now();
+    if (
+      reason === lastDeferredReason &&
+      nowMs - lastDeferredLogAtMs < failureLogIntervalMs
+    ) {
+      return;
+    }
+    lastDeferredReason = reason;
+    lastDeferredLogAtMs = nowMs;
+    const message = `codex wake not delivered: ${reason}`;
+    if (level === "info") {
+      options.logger.info(message);
+    } else {
+      options.logger.warn(message);
+    }
+  };
+
   const idleProbe =
     options.idleProbe ??
     ((id, sig) =>
@@ -704,6 +878,9 @@ export async function startCodexWakeWorker(
         signal: sig,
         killGraceMs,
         registry: activeChildren,
+        onReason: (reason) => {
+          probeState.reason = reason;
+        },
       }));
   const queueSender =
     options.queueSender ??
@@ -716,6 +893,9 @@ export async function startCodexWakeWorker(
         signal: sig,
         killGraceMs,
         registry: activeChildren,
+        onFailure: (reason) => {
+          queueState.reason = reason;
+        },
       }));
   const settleMs = options.settleMs ?? 1_000;
   const pollMs = options.pollMs ?? 5_000;
@@ -739,15 +919,32 @@ export async function startCodexWakeWorker(
   const executeStep = async (): Promise<void> => {
     try {
       const pref = await readWakePreference(options.stateDir, "codex");
-      if (pref === "off") return;
+      if (pref === "off") {
+        const current = await readCodexWakeState(options.stateDir);
+        if (current.latestSeq > current.deliveredSeq) {
+          logDeferred("wake preference is off", "info");
+        }
+        return;
+      }
 
       const reservation = await tryReserveCodexWake({
         stateDir: options.stateDir,
         isPidAlive: options.isPidAlive,
         readProcessIdentity: options.readProcessIdentity,
       });
-      if (!reservation.reserved) return;
+      if (!reservation.reserved) {
+        const reason = await diagnoseUnreservedCodexWake(
+          options.stateDir,
+          options.readProcessIdentity,
+        );
+        if (reason !== null) {
+          logDeferred(reason);
+          scheduleStep(pollMs);
+        }
+        return;
+      }
 
+      probeState.reason = null;
       const idle = await idleProbe(reservation.threadId, abortController.signal);
       if (closed) {
         await settleCodexReservation({
@@ -770,8 +967,11 @@ export async function startCodexWakeWorker(
           reservationId: reservation.reservationId,
           submitted: false,
         });
-        if (recheck.shouldRetry) {
-          scheduleStep(settleMs);
+        if (!closed) {
+          logDeferred("reservation invalidated after idle probe");
+          if (recheck.shouldRetry) {
+            scheduleStep(settleMs);
+          }
         }
         return;
       }
@@ -782,10 +982,13 @@ export async function startCodexWakeWorker(
           reservationId: reservation.reservationId,
           submitted: false,
         });
+        const reason = readReason(probeState, "idle probe returned false");
+        logDeferred(reason, reason === "thread status is active" ? "info" : "warn");
         scheduleStep(pollMs);
         return;
       }
 
+      queueState.reason = null;
       const queued = await queueSender(
         reservation.threadId,
         SNAPPER_WAKE_PROMPT,
@@ -798,8 +1001,14 @@ export async function startCodexWakeWorker(
       });
       if (closed) return;
       if (!queued) {
+        logDeferred(readReason(queueState, "queue sender returned false"));
         scheduleStep(pollMs);
         return;
+      }
+      if (lastDeferredReason !== null) {
+        options.logger.info(`codex wake recovered after: ${lastDeferredReason}`);
+        lastDeferredReason = null;
+        lastDeferredLogAtMs = 0;
       }
       const afterState = await readCodexWakeState(options.stateDir);
       if (afterState.latestSeq > afterState.deliveredSeq && afterState.reservationId === null) {
@@ -808,6 +1017,9 @@ export async function startCodexWakeWorker(
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       options.logger.warn(`codex wake step failed: ${msg}`);
+      if (!closed) {
+        scheduleStep(pollMs);
+      }
     }
   };
 
