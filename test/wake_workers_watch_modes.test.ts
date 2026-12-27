@@ -868,8 +868,12 @@ describe("Cursor and Codex wake workers", () => {
       consumeReservation: true,
     });
 
+    const expectedSignalLog =
+      process.platform === "win32"
+        ? "queue exited with code 1"
+        : "queue terminated by signal SIGKILL";
     const cases: ReadonlyArray<readonly [string, string, string]> = [
-      [signalScript, "queue terminated by signal SIGKILL", "81"],
+      [signalScript, expectedSignalLog, "81"],
       [badOutScript, "queue returned unexpected confirmation", "82"],
     ];
     for (const [script, expectedLog, suffix] of cases) {
